@@ -75,8 +75,8 @@ jobs:
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENROUTER_MODEL: ${{ secrets.OPENROUTER_MODEL }}
-          GREG_SYSTEM_PROMPT: ${{ secrets.GREG_SYSTEM_PROMPT }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL || secrets.OPENROUTER_MODEL }}
+          GREG_SYSTEM_PROMPT: ${{ vars.GREG_SYSTEM_PROMPT || secrets.GREG_SYSTEM_PROMPT }}
 
       - name: Deploy application
         run: flyctl deploy --remote-only --config fly.toml

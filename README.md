@@ -77,8 +77,8 @@ Required GitHub secret:
 - `FLY_API_TOKEN`
 - `DISCORD_BOT_TOKEN`
 - `OPENROUTER_API_KEY`
-- `OPENROUTER_MODEL`
-- `GREG_SYSTEM_PROMPT`
+- `OPENROUTER_MODEL` as a GitHub Variable or Secret
+- `GREG_SYSTEM_PROMPT` as a GitHub Variable or Secret
 
 Recommended repository setup:
 
