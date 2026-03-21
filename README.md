@@ -75,6 +75,10 @@ The repository includes `.github/workflows/ci-cd.yml`.
 Required GitHub secret:
 
 - `FLY_API_TOKEN`
+- `DISCORD_BOT_TOKEN`
+- `OPENROUTER_API_KEY`
+- `OPENROUTER_MODEL`
+- `GREG_SYSTEM_PROMPT`
 
 Recommended repository setup:
 

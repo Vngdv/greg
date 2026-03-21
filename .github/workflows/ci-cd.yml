@@ -54,6 +54,9 @@ jobs:
     timeout-minutes: 20
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     environment: production
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_APP_NAME: greg
     steps:
       - name: Check out code
         uses: actions/checkout@v5
@@ -61,7 +64,23 @@ jobs:
       - name: Install flyctl
         uses: superfly/flyctl-actions/setup-flyctl@master
 
+      - name: Stage Fly secrets
+        run: |
+          flyctl secrets set \
+            DISCORD_BOT_TOKEN="$DISCORD_BOT_TOKEN" \
+            OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
+            OPENROUTER_MODEL="$OPENROUTER_MODEL" \
+            GREG_SYSTEM_PROMPT="$GREG_SYSTEM_PROMPT" \
+            --stage
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ secrets.OPENROUTER_MODEL }}
+          GREG_SYSTEM_PROMPT: ${{ secrets.GREG_SYSTEM_PROMPT }}
+
       - name: Deploy application
         run: flyctl deploy --remote-only --config fly.toml
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+
+      - name: Print Fly logs on failure
+        if: failure()
+        run: flyctl logs --app "$FLY_APP_NAME" --no-tail
