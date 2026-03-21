@@ -1,0 +1,82 @@
+# greg
+
+`greg` is a Discord bot written in Go. It only responds when it is explicitly mentioned in a guild channel, and it sends OpenRouter the mention message plus the replied-to message as context when one exists.
+
+## Behavior
+
+- Ignores DMs.
+- Ignores messages from bots.
+- Ignores messages that do not mention the bot user.
+- Includes the full mention message, including `@greg`, in the OpenRouter request.
+- Includes the replied-to message as additional context when the mention is posted as a reply.
+- Replies in-thread to the triggering Discord message.
+
+## Environment
+
+Required variables:
+
+- `DISCORD_BOT_TOKEN`
+- `OPENROUTER_API_KEY`
+- `OPENROUTER_MODEL`
+- `GREG_SYSTEM_PROMPT`
+
+Optional variables:
+
+- `LOG_LEVEL` with `debug`, `info`, `warn`, or `error`
+- `OPENROUTER_BASE_URL` if you need to override the API base URL
+
+## Local Run
+
+1. Create a real env file or export the variables from `.env.example`.
+2. Run `go mod tidy`.
+3. Run `go test ./...`.
+4. Run `go run ./cmd/greg`.
+
+Make sure the Discord bot has the `MESSAGE CONTENT INTENT` enabled in the Discord developer portal.
+
+## Docker
+
+Build:
+
+```bash
+docker build -t greg .
+```
+
+Run:
+
+```bash
+docker run --rm --env-file .env greg
+```
+
+## Fly.io
+
+1. Create the Fly app if needed: `fly launch --no-deploy`.
+2. Set secrets:
+
+```bash
+fly secrets set \
+  DISCORD_BOT_TOKEN=... \
+  OPENROUTER_API_KEY=... \
+  OPENROUTER_MODEL=... \
+  GREG_SYSTEM_PROMPT='You are greg.'
+```
+
+3. Adjust `app` in `fly.toml` if `greg` is not available.
+4. Deploy with `fly deploy`.
+
+## GitHub Actions
+
+The repository includes `.github/workflows/ci-cd.yml`.
+
+- Pull requests run `go test ./...` and `docker build`.
+- Pushes to `main` run tests, build the Docker image, and deploy to Fly.io.
+- Manual deploys are available through `workflow_dispatch`.
+
+Required GitHub secret:
+
+- `FLY_API_TOKEN`
+
+Recommended repository setup:
+
+- keep your Fly app name correct in `fly.toml`
+- protect the `main` branch so deployments only happen from reviewed changes

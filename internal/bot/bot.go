@@ -1,0 +1,245 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"github.com/bwmarrin/discordgo"
+
+	"greg/internal/config"
+	"greg/internal/openrouter"
+)
+
+const discordMessageLimit = 2000
+
+type completer interface {
+	Complete(ctx context.Context, messages []openrouter.Message) (string, error)
+}
+
+type Bot struct {
+	session      *discordgo.Session
+	client       completer
+	logger       *slog.Logger
+	systemPrompt string
+}
+
+func New(cfg config.Config, client completer, logger *slog.Logger) (*Bot, error) {
+	session, err := discordgo.New("Bot " + cfg.DiscordBotToken)
+	if err != nil {
+		return nil, fmt.Errorf("create session: %w", err)
+	}
+
+	session.Identify.Intents = discordgo.IntentGuildMessages | discordgo.IntentMessageContent | discordgo.IntentGuilds
+
+	b := &Bot{
+		session:      session,
+		client:       client,
+		logger:       logger,
+		systemPrompt: cfg.SystemPrompt,
+	}
+
+	session.AddHandler(b.onMessageCreate)
+
+	return b, nil
+}
+
+func (b *Bot) Start() error {
+	return b.session.Open()
+}
+
+func (b *Bot) Close(_ context.Context) error {
+	return b.session.Close()
+}
+
+func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCreate) {
+	botUser := s.State.User
+	if !shouldHandleMessage(event, botUser) {
+		if botUser == nil {
+			b.logger.Warn("discord state user unavailable")
+		}
+		return
+	}
+
+	if err := s.ChannelTyping(event.ChannelID); err != nil {
+		b.logger.Debug("send typing indicator", "error", err)
+	}
+
+	contextMessages, err := b.buildContextMessages(s, event.Message)
+	if err != nil {
+		b.logger.Error("build context", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
+			b.logger.Error("reply with error", "channel_id", event.ChannelID, "message_id", event.ID, "error", sendErr)
+		}
+		return
+	}
+
+	response, err := b.client.Complete(context.Background(), contextMessages)
+	if err != nil {
+		b.logger.Error("complete message", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
+			b.logger.Error("reply with error", "channel_id", event.ChannelID, "message_id", event.ID, "error", sendErr)
+		}
+		return
+	}
+
+	for _, chunk := range splitDiscordMessage(response) {
+		if _, err := s.ChannelMessageSendComplex(event.ChannelID, &discordgo.MessageSend{
+			Content: chunk,
+			Reference: &discordgo.MessageReference{
+				MessageID: event.ID,
+				ChannelID: event.ChannelID,
+				GuildID:   event.GuildID,
+			},
+			AllowedMentions: &discordgo.MessageAllowedMentions{
+				RepliedUser: false,
+			},
+		}); err != nil {
+			b.logger.Error("send response", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+			return
+		}
+	}
+}
+
+func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message) ([]openrouter.Message, error) {
+	if msg == nil {
+		return nil, errors.New("message was nil")
+	}
+
+	messages := []openrouter.Message{
+		{
+			Role:    "system",
+			Content: b.systemPrompt,
+		},
+	}
+
+	if referenced := resolveReferencedMessage(s, msg); referenced != nil {
+		messages = append(messages, openrouter.Message{
+			Role:    "user",
+			Content: formatReferencedMessage(referenced),
+		})
+	}
+
+	messages = append(messages, openrouter.Message{
+		Role:    "user",
+		Content: formatMentionMessage(msg),
+	})
+
+	return messages, nil
+}
+
+func resolveReferencedMessage(s *discordgo.Session, msg *discordgo.Message) *discordgo.Message {
+	if msg == nil || msg.MessageReference == nil {
+		return nil
+	}
+	if msg.ReferencedMessage != nil {
+		return msg.ReferencedMessage
+	}
+	if msg.MessageReference.MessageID == "" {
+		return nil
+	}
+
+	referenced, err := s.ChannelMessage(msg.ChannelID, msg.MessageReference.MessageID)
+	if err != nil {
+		return nil
+	}
+	return referenced
+}
+
+func mentionsUser(msg *discordgo.Message, userID string) bool {
+	if msg == nil || userID == "" {
+		return false
+	}
+
+	for _, user := range msg.Mentions {
+		if user != nil && user.ID == userID {
+			return true
+		}
+	}
+
+	return false
+}
+
+func shouldHandleMessage(event *discordgo.MessageCreate, botUser *discordgo.User) bool {
+	if event == nil || event.Author == nil || botUser == nil {
+		return false
+	}
+	if event.Author.Bot {
+		return false
+	}
+	if event.GuildID == "" {
+		return false
+	}
+
+	return mentionsUser(event.Message, botUser.ID)
+}
+
+func formatReferencedMessage(msg *discordgo.Message) string {
+	return "Replied-to message:\n" + renderMessageContext(msg)
+}
+
+func formatMentionMessage(msg *discordgo.Message) string {
+	return "Mention message:\n" + renderMessageContext(msg)
+}
+
+func renderMessageContext(msg *discordgo.Message) string {
+	if msg == nil {
+		return "(missing message)"
+	}
+
+	author := "unknown"
+	if msg.Author != nil && msg.Author.Username != "" {
+		author = msg.Author.Username
+	}
+
+	content := strings.TrimSpace(msg.Content)
+	if content == "" {
+		content = "(no text content)"
+	}
+
+	return fmt.Sprintf("Author: %s\nContent: %s", author, content)
+}
+
+func splitDiscordMessage(content string) []string {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return []string{"(empty response)"}
+	}
+
+	if len(content) <= discordMessageLimit {
+		return []string{content}
+	}
+
+	var chunks []string
+	remaining := content
+	for len(remaining) > discordMessageLimit {
+		cut := strings.LastIndex(remaining[:discordMessageLimit], "\n")
+		if cut == -1 || cut < discordMessageLimit/2 {
+			cut = discordMessageLimit
+		}
+		chunks = append(chunks, strings.TrimSpace(remaining[:cut]))
+		remaining = strings.TrimSpace(remaining[cut:])
+	}
+	if remaining != "" {
+		chunks = append(chunks, remaining)
+	}
+
+	return chunks
+}
+
+func (b *Bot) replyWithError(s *discordgo.Session, msg *discordgo.Message) error {
+	_, err := s.ChannelMessageSendComplex(msg.ChannelID, &discordgo.MessageSend{
+		Content: "I couldn't reach my model right now. Try again in a moment.",
+		Reference: &discordgo.MessageReference{
+			MessageID: msg.ID,
+			ChannelID: msg.ChannelID,
+			GuildID:   msg.GuildID,
+		},
+		AllowedMentions: &discordgo.MessageAllowedMentions{
+			RepliedUser: false,
+		},
+	})
+	return err
+}

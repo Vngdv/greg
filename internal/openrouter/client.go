@@ -1,0 +1,156 @@
+package openrouter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"greg/internal/config"
+)
+
+const completionsPath = "/chat/completions"
+
+type Client struct {
+	baseURL    string
+	apiKey     string
+	model      string
+	httpClient *http.Client
+	logger     *slog.Logger
+}
+
+type Message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type chatCompletionRequest struct {
+	Model    string    `json:"model"`
+	Messages []Message `json:"messages"`
+}
+
+type chatCompletionResponse struct {
+	Choices []struct {
+		Message struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+type contentPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func NewClient(cfg config.Config, logger *slog.Logger) *Client {
+	return &Client{
+		baseURL: strings.TrimRight(cfg.OpenRouterBaseURL, "/"),
+		apiKey:  cfg.OpenRouterAPIKey,
+		model:   cfg.OpenRouterModel,
+		httpClient: &http.Client{
+			Timeout: cfg.RequestTimeout,
+		},
+		logger: logger,
+	}
+}
+
+func (c *Client) Complete(ctx context.Context, messages []Message) (string, error) {
+	payload := chatCompletionRequest{
+		Model:    c.model,
+		Messages: messages,
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+completionsPath, bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("create request: %w", err)
+	}
+
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Title", "greg")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("do request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read response: %w", err)
+	}
+
+	if resp.StatusCode >= http.StatusBadRequest {
+		return "", fmt.Errorf("openrouter returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+	}
+
+	var decoded chatCompletionResponse
+	if err := json.Unmarshal(responseBody, &decoded); err != nil {
+		return "", fmt.Errorf("decode response: %w", err)
+	}
+
+	if decoded.Error != nil && decoded.Error.Message != "" {
+		return "", fmt.Errorf("openrouter error: %s", decoded.Error.Message)
+	}
+
+	if len(decoded.Choices) == 0 {
+		return "", fmt.Errorf("openrouter response did not include any choices")
+	}
+
+	content, err := extractContent(decoded.Choices[0].Message.Content)
+	if err != nil {
+		return "", err
+	}
+
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return "", fmt.Errorf("openrouter response content was empty")
+	}
+
+	return content, nil
+}
+
+func extractContent(raw json.RawMessage) (string, error) {
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text, nil
+	}
+
+	var parts []contentPart
+	if err := json.Unmarshal(raw, &parts); err == nil {
+		var builder strings.Builder
+		for _, part := range parts {
+			if part.Type == "text" || part.Type == "" {
+				builder.WriteString(part.Text)
+			}
+		}
+		return builder.String(), nil
+	}
+
+	return "", fmt.Errorf("unsupported response content format")
+}
+
+func NewTestClient(baseURL, apiKey, model string, timeout time.Duration, logger *slog.Logger) *Client {
+	return &Client{
+		baseURL: baseURL,
+		apiKey:  apiKey,
+		model:   model,
+		httpClient: &http.Client{
+			Timeout: timeout,
+		},
+		logger: logger,
+	}
+}

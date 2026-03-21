@@ -1,0 +1,11 @@
+app = "greg"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  LOG_LEVEL = "info"
+
+[processes]
+  app = "/app/greg"

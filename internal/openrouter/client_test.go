@@ -1,0 +1,83 @@
+package openrouter
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCompleteSendsRequestAndParsesStringContent(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got, want := r.Header.Get("Authorization"), "Bearer api-key"; got != want {
+			t.Fatalf("expected authorization header %q, got %q", want, got)
+		}
+
+		var payload struct {
+			Model    string    `json:"model"`
+			Messages []Message `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+
+		if payload.Model != "test-model" {
+			t.Fatalf("expected model %q, got %q", "test-model", payload.Model)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"hello from greg"}}]}`))
+	}))
+	defer server.Close()
+
+	client := NewTestClient(server.URL, "api-key", "test-model", 2*time.Second, slog.Default())
+
+	got, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "ping"}})
+	if err != nil {
+		t.Fatalf("Complete returned error: %v", err)
+	}
+
+	if got != "hello from greg" {
+		t.Fatalf("expected response %q, got %q", "hello from greg", got)
+	}
+}
+
+func TestCompleteReturnsErrorForBadStatus(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"bad request"}}`, http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	client := NewTestClient(server.URL, "api-key", "test-model", 2*time.Second, slog.Default())
+
+	_, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "ping"}})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "openrouter returned 400") {
+		t.Fatalf("expected bad status error, got %q", err.Error())
+	}
+}
+
+func TestExtractContentSupportsTextParts(t *testing.T) {
+	t.Parallel()
+
+	raw := json.RawMessage(`[{"type":"text","text":"hello "},{"type":"text","text":"world"}]`)
+
+	got, err := extractContent(raw)
+	if err != nil {
+		t.Fatalf("extractContent returned error: %v", err)
+	}
+
+	if got != "hello world" {
+		t.Fatalf("expected %q, got %q", "hello world", got)
+	}
+}
