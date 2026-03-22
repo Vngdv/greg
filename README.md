@@ -9,6 +9,7 @@
 - Ignores messages that do not mention the bot user.
 - Includes the full mention message, including `@greg`, in the OpenRouter request.
 - Includes the replied-to message as additional context when the mention is posted as a reply.
+- Enables OpenRouter web search automatically for `x-ai/grok-*` models unless you explicitly disable it.
 - Replies in-thread to the triggering Discord message.
 
 ## Environment
@@ -24,6 +25,8 @@ Optional variables:
 
 - `LOG_LEVEL` with `debug`, `info`, `warn`, or `error`
 - `OPENROUTER_BASE_URL` if you need to override the API base URL
+- `OPENROUTER_ENABLE_WEB_SEARCH` to force web search on or off
+- `OPENROUTER_WEB_SEARCH_ENGINE` to override the OpenRouter web plugin engine; defaults to `native`
 
 ## Local Run
 

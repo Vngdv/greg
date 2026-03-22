@@ -17,11 +17,13 @@ import (
 const completionsPath = "/chat/completions"
 
 type Client struct {
-	baseURL    string
-	apiKey     string
-	model      string
-	httpClient *http.Client
-	logger     *slog.Logger
+	baseURL         string
+	apiKey          string
+	model           string
+	enableWebSearch bool
+	webSearchEngine string
+	httpClient      *http.Client
+	logger          *slog.Logger
 }
 
 type Message struct {
@@ -30,8 +32,9 @@ type Message struct {
 }
 
 type chatCompletionRequest struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
+	Model    string         `json:"model"`
+	Messages []Message      `json:"messages"`
+	Plugins  []pluginConfig `json:"plugins,omitempty"`
 }
 
 type chatCompletionResponse struct {
@@ -50,11 +53,18 @@ type contentPart struct {
 	Text string `json:"text"`
 }
 
+type pluginConfig struct {
+	ID     string `json:"id"`
+	Engine string `json:"engine,omitempty"`
+}
+
 func NewClient(cfg config.Config, logger *slog.Logger) *Client {
 	return &Client{
-		baseURL: strings.TrimRight(cfg.OpenRouterBaseURL, "/"),
-		apiKey:  cfg.OpenRouterAPIKey,
-		model:   cfg.OpenRouterModel,
+		baseURL:         strings.TrimRight(cfg.OpenRouterBaseURL, "/"),
+		apiKey:          cfg.OpenRouterAPIKey,
+		model:           cfg.OpenRouterModel,
+		enableWebSearch: cfg.OpenRouterEnableWebSearch,
+		webSearchEngine: strings.TrimSpace(cfg.OpenRouterWebSearchEngine),
 		httpClient: &http.Client{
 			Timeout: cfg.RequestTimeout,
 		},
@@ -66,6 +76,7 @@ func (c *Client) Complete(ctx context.Context, messages []Message) (string, erro
 	payload := chatCompletionRequest{
 		Model:    c.model,
 		Messages: messages,
+		Plugins:  c.plugins(),
 	}
 
 	body, err := json.Marshal(payload)
@@ -153,4 +164,17 @@ func NewTestClient(baseURL, apiKey, model string, timeout time.Duration, logger 
 		},
 		logger: logger,
 	}
+}
+
+func (c *Client) plugins() []pluginConfig {
+	if !c.enableWebSearch {
+		return nil
+	}
+
+	plugin := pluginConfig{ID: "web"}
+	if c.webSearchEngine != "" {
+		plugin.Engine = c.webSearchEngine
+	}
+
+	return []pluginConfig{plugin}
 }

@@ -20,8 +20,9 @@ func TestCompleteSendsRequestAndParsesStringContent(t *testing.T) {
 		}
 
 		var payload struct {
-			Model    string    `json:"model"`
-			Messages []Message `json:"messages"`
+			Model    string         `json:"model"`
+			Messages []Message      `json:"messages"`
+			Plugins  []pluginConfig `json:"plugins"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatalf("decode request body: %v", err)
@@ -31,12 +32,24 @@ func TestCompleteSendsRequestAndParsesStringContent(t *testing.T) {
 			t.Fatalf("expected model %q, got %q", "test-model", payload.Model)
 		}
 
+		if len(payload.Plugins) != 1 {
+			t.Fatalf("expected 1 plugin, got %d", len(payload.Plugins))
+		}
+		if payload.Plugins[0].ID != "web" {
+			t.Fatalf("expected web plugin, got %q", payload.Plugins[0].ID)
+		}
+		if payload.Plugins[0].Engine != "native" {
+			t.Fatalf("expected native engine, got %q", payload.Plugins[0].Engine)
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"hello from greg"}}]}`))
 	}))
 	defer server.Close()
 
 	client := NewTestClient(server.URL, "api-key", "test-model", 2*time.Second, slog.Default())
+	client.enableWebSearch = true
+	client.webSearchEngine = "native"
 
 	got, err := client.Complete(context.Background(), []Message{{Role: "user", Content: "ping"}})
 	if err != nil {
@@ -45,6 +58,16 @@ func TestCompleteSendsRequestAndParsesStringContent(t *testing.T) {
 
 	if got != "hello from greg" {
 		t.Fatalf("expected response %q, got %q", "hello from greg", got)
+	}
+}
+
+func TestPluginsDisabledByDefault(t *testing.T) {
+	t.Parallel()
+
+	client := NewTestClient("https://example.com", "api-key", "test-model", 2*time.Second, slog.Default())
+
+	if got := client.plugins(); got != nil {
+		t.Fatalf("expected no plugins, got %#v", got)
 	}
 }
 

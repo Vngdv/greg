@@ -37,6 +37,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	t.Setenv("GREG_SYSTEM_PROMPT", "You are greg.")
 	_ = os.Unsetenv("OPENROUTER_BASE_URL")
 	_ = os.Unsetenv("LOG_LEVEL")
+	_ = os.Unsetenv("OPENROUTER_ENABLE_WEB_SEARCH")
 
 	cfg, err := Load()
 	if err != nil {
@@ -49,5 +50,43 @@ func TestLoadAppliesDefaults(t *testing.T) {
 
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Fatalf("expected default log level %v, got %v", slog.LevelInfo, cfg.LogLevel)
+	}
+
+	if cfg.OpenRouterEnableWebSearch {
+		t.Fatal("expected web search to be disabled by default for non-grok models")
+	}
+}
+
+func TestLoadEnablesWebSearchForGrokByDefault(t *testing.T) {
+	t.Setenv("DISCORD_BOT_TOKEN", "discord-token")
+	t.Setenv("OPENROUTER_API_KEY", "openrouter-token")
+	t.Setenv("OPENROUTER_MODEL", "x-ai/grok-4.1")
+	t.Setenv("GREG_SYSTEM_PROMPT", "You are greg.")
+	_ = os.Unsetenv("OPENROUTER_ENABLE_WEB_SEARCH")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+
+	if !cfg.OpenRouterEnableWebSearch {
+		t.Fatal("expected web search to be enabled by default for grok models")
+	}
+}
+
+func TestLoadAllowsDisablingWebSearchExplicitly(t *testing.T) {
+	t.Setenv("DISCORD_BOT_TOKEN", "discord-token")
+	t.Setenv("OPENROUTER_API_KEY", "openrouter-token")
+	t.Setenv("OPENROUTER_MODEL", "x-ai/grok-4.1")
+	t.Setenv("GREG_SYSTEM_PROMPT", "You are greg.")
+	t.Setenv("OPENROUTER_ENABLE_WEB_SEARCH", "false")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+
+	if cfg.OpenRouterEnableWebSearch {
+		t.Fatal("expected explicit disable to override model default")
 	}
 }
