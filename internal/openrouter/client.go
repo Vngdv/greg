@@ -28,7 +28,7 @@ type Client struct {
 
 type Message struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
 }
 
 type chatCompletionRequest struct {
@@ -48,14 +48,19 @@ type chatCompletionResponse struct {
 	} `json:"error,omitempty"`
 }
 
-type contentPart struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+type ContentPart struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
 }
 
 type pluginConfig struct {
 	ID     string `json:"id"`
 	Engine string `json:"engine,omitempty"`
+}
+
+type ImageURL struct {
+	URL string `json:"url"`
 }
 
 func NewClient(cfg config.Config, logger *slog.Logger) *Client {
@@ -140,7 +145,7 @@ func extractContent(raw json.RawMessage) (string, error) {
 		return text, nil
 	}
 
-	var parts []contentPart
+	var parts []ContentPart
 	if err := json.Unmarshal(raw, &parts); err == nil {
 		var builder strings.Builder
 		for _, part := range parts {
@@ -152,6 +157,51 @@ func extractContent(raw json.RawMessage) (string, error) {
 	}
 
 	return "", fmt.Errorf("unsupported response content format")
+}
+
+func TextMessage(role, text string) Message {
+	return Message{
+		Role:    role,
+		Content: text,
+	}
+}
+
+func PartsMessage(role string, parts []ContentPart) Message {
+	filtered := make([]ContentPart, 0, len(parts))
+	for _, part := range parts {
+		if part.Type == "text" && strings.TrimSpace(part.Text) == "" {
+			continue
+		}
+		if part.Type == "image_url" && (part.ImageURL == nil || strings.TrimSpace(part.ImageURL.URL) == "") {
+			continue
+		}
+		filtered = append(filtered, part)
+	}
+
+	if len(filtered) == 1 && filtered[0].Type == "text" {
+		return TextMessage(role, filtered[0].Text)
+	}
+
+	return Message{
+		Role:    role,
+		Content: filtered,
+	}
+}
+
+func TextPart(text string) ContentPart {
+	return ContentPart{
+		Type: "text",
+		Text: text,
+	}
+}
+
+func ImageURLPart(url string) ContentPart {
+	return ContentPart{
+		Type: "image_url",
+		ImageURL: &ImageURL{
+			URL: url,
+		},
+	}
 }
 
 func NewTestClient(baseURL, apiKey, model string, timeout time.Duration, logger *slog.Logger) *Client {

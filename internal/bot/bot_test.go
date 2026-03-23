@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/bwmarrin/discordgo"
+
+	"greg/internal/openrouter"
 )
 
 func TestMentionsUser(t *testing.T) {
@@ -99,11 +101,11 @@ func TestBuildContextMessagesIncludesReplyAndMention(t *testing.T) {
 		t.Fatalf("expected 3 messages, got %d", len(messages))
 	}
 
-	if got, want := messages[1].Content, "Replied-to message:\nAuthor: alice\nContent: This is the replied-to message."; got != want {
+	if got, want := messageTextContent(t, messages[1]), "Earlier reply chain message:\nAuthor: alice\nContent: This is the replied-to message."; got != want {
 		t.Fatalf("expected replied context %q, got %q", want, got)
 	}
 
-	if got, want := messages[2].Content, "Mention message:\nAuthor: bob\nContent: Hey @greg can you help?"; got != want {
+	if got, want := messageTextContent(t, messages[2]), "Mention message:\nAuthor: bob\nContent: Hey @greg can you help?"; got != want {
 		t.Fatalf("expected mention context %q, got %q", want, got)
 	}
 }
@@ -129,8 +131,102 @@ func TestBuildContextMessagesWithoutReplyUsesMentionOnly(t *testing.T) {
 		t.Fatalf("expected 2 messages, got %d", len(messages))
 	}
 
-	if got, want := messages[1].Content, "Mention message:\nAuthor: bob\nContent: Hi @greg"; got != want {
+	if got, want := messageTextContent(t, messages[1]), "Mention message:\nAuthor: bob\nContent: Hi @greg"; got != want {
 		t.Fatalf("expected mention context %q, got %q", want, got)
+	}
+}
+
+func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
+	t.Parallel()
+
+	b := &Bot{
+		systemPrompt: "You are greg.",
+	}
+
+	root := &discordgo.Message{
+		ID:      "root",
+		Content: "root message",
+		Author:  &discordgo.User{Username: "alice"},
+	}
+
+	reply := &discordgo.Message{
+		ID:      "reply",
+		Content: "middle reply",
+		Author:  &discordgo.User{Username: "bob"},
+		MessageReference: &discordgo.MessageReference{
+			MessageID: "root",
+		},
+		ReferencedMessage: root,
+	}
+
+	msg := &discordgo.Message{
+		ID:      "mention",
+		Content: "@greg latest reply",
+		Author:  &discordgo.User{Username: "carol"},
+		MessageReference: &discordgo.MessageReference{
+			MessageID: "reply",
+		},
+		ReferencedMessage: reply,
+	}
+
+	messages, err := b.buildContextMessages(&discordgo.Session{}, msg)
+	if err != nil {
+		t.Fatalf("buildContextMessages returned error: %v", err)
+	}
+
+	if len(messages) != 4 {
+		t.Fatalf("expected 4 messages, got %d", len(messages))
+	}
+
+	if got, want := messageTextContent(t, messages[1]), "Earlier reply chain message:\nAuthor: alice\nContent: root message"; got != want {
+		t.Fatalf("expected root context %q, got %q", want, got)
+	}
+
+	if got, want := messageTextContent(t, messages[2]), "Earlier reply chain message:\nAuthor: bob\nContent: middle reply"; got != want {
+		t.Fatalf("expected reply context %q, got %q", want, got)
+	}
+}
+
+func TestBuildContextMessagesIncludesImageParts(t *testing.T) {
+	t.Parallel()
+
+	b := &Bot{
+		systemPrompt: "You are greg.",
+	}
+
+	msg := &discordgo.Message{
+		Content: "Look at this @greg",
+		Author:  &discordgo.User{Username: "bob"},
+		Attachments: []*discordgo.MessageAttachment{
+			{
+				URL:         "https://cdn.discordapp.com/test.png",
+				Filename:    "test.png",
+				ContentType: "image/png",
+			},
+		},
+	}
+
+	messages, err := b.buildContextMessages(&discordgo.Session{}, msg)
+	if err != nil {
+		t.Fatalf("buildContextMessages returned error: %v", err)
+	}
+
+	parts, ok := messages[1].Content.([]openrouter.ContentPart)
+	if !ok {
+		t.Fatalf("expected multipart content, got %T", messages[1].Content)
+	}
+
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 parts, got %d", len(parts))
+	}
+	if parts[0].Type != "text" {
+		t.Fatalf("expected first part to be text, got %q", parts[0].Type)
+	}
+	if parts[1].Type != "image_url" {
+		t.Fatalf("expected second part to be image_url, got %q", parts[1].Type)
+	}
+	if parts[1].ImageURL == nil || parts[1].ImageURL.URL != "https://cdn.discordapp.com/test.png" {
+		t.Fatalf("unexpected image part: %#v", parts[1].ImageURL)
 	}
 }
 
@@ -149,4 +245,15 @@ func TestSplitDiscordMessage(t *testing.T) {
 	if len(chunks[0]) > discordMessageLimit {
 		t.Fatalf("expected first chunk <= %d chars, got %d", discordMessageLimit, len(chunks[0]))
 	}
+}
+
+func messageTextContent(t *testing.T, message openrouter.Message) string {
+	t.Helper()
+
+	text, ok := message.Content.(string)
+	if !ok {
+		t.Fatalf("expected string content, got %T", message.Content)
+	}
+
+	return text
 }

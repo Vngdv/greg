@@ -8,7 +8,8 @@
 - Ignores messages from bots.
 - Ignores messages that do not mention the bot user.
 - Includes the full mention message, including `@greg`, in the OpenRouter request.
-- Includes the replied-to message as additional context when the mention is posted as a reply.
+- Includes image attachments and embed images in the OpenRouter context when present.
+- Walks the full reply chain and includes all earlier messages in order when the mention is posted in a reply thread.
 - Enables OpenRouter web search automatically for `x-ai/grok-*` models unless you explicitly disable it.
 - Replies in-thread to the triggering Discord message.
 
