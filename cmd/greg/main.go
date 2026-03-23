@@ -11,6 +11,7 @@ import (
 	"greg/internal/bot"
 	"greg/internal/config"
 	"greg/internal/openrouter"
+	"greg/internal/rag"
 )
 
 func main() {
@@ -25,7 +26,13 @@ func main() {
 
 	client := openrouter.NewClient(cfg, logger)
 
-	discordBot, err := bot.New(cfg, client, logger)
+	ragService, err := rag.NewService(cfg, client, client, logger)
+	if err != nil {
+		logger.Error("create rag service", "error", err)
+		os.Exit(1)
+	}
+
+	discordBot, err := bot.New(cfg, client, ragService, logger)
 	if err != nil {
 		logger.Error("create discord bot", "error", err)
 		os.Exit(1)
@@ -44,6 +51,9 @@ func main() {
 
 		if err := discordBot.Close(shutdownCtx); err != nil {
 			logger.Error("close discord bot", "error", err)
+		}
+		if err := ragService.Close(); err != nil {
+			logger.Error("close rag service", "error", err)
 		}
 	}()
 

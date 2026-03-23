@@ -6,6 +6,11 @@ primary_region = "fra"
 
 [env]
   LOG_LEVEL = "info"
+  SQLITE_PATH = "/data/greg.db"
 
 [processes]
   app = "/app/greg"
+
+[[mounts]]
+  source = "greg_data"
+  destination = "/data"

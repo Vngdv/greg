@@ -130,7 +130,7 @@ func TestBuildContextMessagesIncludesReplyAndMention(t *testing.T) {
 
 	msg.GuildID = "guild-1"
 
-	messages, err := b.buildContextMessages(session, msg)
+	messages, err := b.buildContextMessages(session, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestBuildContextMessagesWithoutReplyUsesMentionOnly(t *testing.T) {
 		Author:  &discordgo.User{Username: "bob"},
 	}
 
-	messages, err := b.buildContextMessages(&discordgo.Session{}, msg)
+	messages, err := b.buildContextMessages(&discordgo.Session{}, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 		ReferencedMessage: reply,
 	}
 
-	messages, err := b.buildContextMessages(session, msg)
+	messages, err := b.buildContextMessages(session, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -251,7 +251,7 @@ func TestBuildContextMessagesIncludesImageParts(t *testing.T) {
 		},
 	}
 
-	messages, err := b.buildContextMessages(&discordgo.Session{}, msg)
+	messages, err := b.buildContextMessages(&discordgo.Session{}, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -291,6 +291,26 @@ func TestFormatGuildEmojiContext(t *testing.T) {
 	}
 	if !strings.Contains(got, "Do not invent custom emoji IDs") {
 		t.Fatalf("expected usage guidance, got %q", got)
+	}
+}
+
+func TestParseCommand(t *testing.T) {
+	t.Parallel()
+
+	got := parseCommand("<@123> index this pdf what does it say about pricing?")
+	if !got.indexPDF {
+		t.Fatal("expected pdf command to be detected")
+	}
+	if got.queryText != "what does it say about pricing?" {
+		t.Fatalf("unexpected pdf query text: %q", got.queryText)
+	}
+
+	got = parseCommand("<@&999> remember that my timezone is UTC")
+	if !got.remember {
+		t.Fatal("expected remember command to be detected")
+	}
+	if got.rememberText != "that my timezone is UTC" {
+		t.Fatalf("unexpected remember text: %q", got.rememberText)
 	}
 }
 

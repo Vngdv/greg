@@ -15,11 +15,13 @@ import (
 )
 
 const completionsPath = "/chat/completions"
+const embeddingsPath = "/embeddings"
 
 type Client struct {
 	baseURL         string
 	apiKey          string
 	model           string
+	embeddingModel  string
 	enableWebSearch bool
 	webSearchEngine string
 	httpClient      *http.Client
@@ -48,6 +50,21 @@ type chatCompletionResponse struct {
 	} `json:"error,omitempty"`
 }
 
+type embeddingsRequest struct {
+	Model          string   `json:"model"`
+	Input          []string `json:"input"`
+	EncodingFormat string   `json:"encoding_format,omitempty"`
+}
+
+type embeddingsResponse struct {
+	Data []struct {
+		Embedding []float64 `json:"embedding"`
+	} `json:"data"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
 type ContentPart struct {
 	Type     string    `json:"type"`
 	Text     string    `json:"text,omitempty"`
@@ -68,6 +85,7 @@ func NewClient(cfg config.Config, logger *slog.Logger) *Client {
 		baseURL:         strings.TrimRight(cfg.OpenRouterBaseURL, "/"),
 		apiKey:          cfg.OpenRouterAPIKey,
 		model:           cfg.OpenRouterModel,
+		embeddingModel:  cfg.OpenRouterEmbeddingModel,
 		enableWebSearch: cfg.OpenRouterEnableWebSearch,
 		webSearchEngine: strings.TrimSpace(cfg.OpenRouterWebSearchEngine),
 		httpClient: &http.Client{
@@ -139,6 +157,65 @@ func (c *Client) Complete(ctx context.Context, messages []Message) (string, erro
 	return content, nil
 }
 
+func (c *Client) EmbedTexts(ctx context.Context, inputs []string) ([][]float64, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+
+	payload := embeddingsRequest{
+		Model:          c.embeddingModel,
+		Input:          inputs,
+		EncodingFormat: "float",
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal embeddings request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+embeddingsPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("create embeddings request: %w", err)
+	}
+
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Title", "greg")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("do embeddings request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read embeddings response: %w", err)
+	}
+
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, fmt.Errorf("openrouter embeddings returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+	}
+
+	var decoded embeddingsResponse
+	if err := json.Unmarshal(responseBody, &decoded); err != nil {
+		return nil, fmt.Errorf("decode embeddings response: %w", err)
+	}
+	if decoded.Error != nil && decoded.Error.Message != "" {
+		return nil, fmt.Errorf("openrouter embeddings error: %s", decoded.Error.Message)
+	}
+	if len(decoded.Data) != len(inputs) {
+		return nil, fmt.Errorf("expected %d embeddings, got %d", len(inputs), len(decoded.Data))
+	}
+
+	vectors := make([][]float64, 0, len(decoded.Data))
+	for _, item := range decoded.Data {
+		vectors = append(vectors, item.Embedding)
+	}
+
+	return vectors, nil
+}
+
 func extractContent(raw json.RawMessage) (string, error) {
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
@@ -206,9 +283,10 @@ func ImageURLPart(url string) ContentPart {
 
 func NewTestClient(baseURL, apiKey, model string, timeout time.Duration, logger *slog.Logger) *Client {
 	return &Client{
-		baseURL: baseURL,
-		apiKey:  apiKey,
-		model:   model,
+		baseURL:        baseURL,
+		apiKey:         apiKey,
+		model:          model,
+		embeddingModel: model,
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},

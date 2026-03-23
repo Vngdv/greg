@@ -69,11 +69,13 @@ jobs:
           test -n "$DISCORD_BOT_TOKEN" || { echo "Missing DISCORD_BOT_TOKEN"; exit 1; }
           test -n "$OPENROUTER_API_KEY" || { echo "Missing OPENROUTER_API_KEY"; exit 1; }
           test -n "$OPENROUTER_MODEL" || { echo "Missing OPENROUTER_MODEL"; exit 1; }
+          test -n "$OPENROUTER_EMBEDDING_MODEL" || { echo "Missing OPENROUTER_EMBEDDING_MODEL"; exit 1; }
           test -n "$GREG_SYSTEM_PROMPT" || { echo "Missing GREG_SYSTEM_PROMPT"; exit 1; }
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL || secrets.OPENROUTER_MODEL }}
+          OPENROUTER_EMBEDDING_MODEL: ${{ vars.OPENROUTER_EMBEDDING_MODEL || secrets.OPENROUTER_EMBEDDING_MODEL }}
           GREG_SYSTEM_PROMPT: ${{ vars.GREG_SYSTEM_PROMPT || secrets.GREG_SYSTEM_PROMPT }}
 
       - name: Stage Fly secrets
@@ -82,6 +84,7 @@ jobs:
             DISCORD_BOT_TOKEN="$DISCORD_BOT_TOKEN" \
             OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
             OPENROUTER_MODEL="$OPENROUTER_MODEL" \
+            OPENROUTER_EMBEDDING_MODEL="$OPENROUTER_EMBEDDING_MODEL" \
             GREG_SYSTEM_PROMPT="$GREG_SYSTEM_PROMPT" \
             --app "$FLY_APP_NAME" \
             --stage
@@ -89,6 +92,7 @@ jobs:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL || secrets.OPENROUTER_MODEL }}
+          OPENROUTER_EMBEDDING_MODEL: ${{ vars.OPENROUTER_EMBEDDING_MODEL || secrets.OPENROUTER_EMBEDDING_MODEL }}
           GREG_SYSTEM_PROMPT: ${{ vars.GREG_SYSTEM_PROMPT || secrets.GREG_SYSTEM_PROMPT }}
 
       - name: Deploy application

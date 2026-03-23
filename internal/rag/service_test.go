@@ -1,0 +1,91 @@
+package rag
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"log/slog"
+
+	"greg/internal/config"
+)
+
+type fakeEmbedder struct{}
+
+func (fakeEmbedder) EmbedTexts(_ context.Context, inputs []string) ([][]float64, error) {
+	vectors := make([][]float64, 0, len(inputs))
+	for _, input := range inputs {
+		lower := strings.ToLower(input)
+		switch {
+		case strings.Contains(lower, "blue"):
+			vectors = append(vectors, []float64{1, 0, 0})
+		case strings.Contains(lower, "price"):
+			vectors = append(vectors, []float64{0, 1, 0})
+		default:
+			vectors = append(vectors, []float64{0, 0, 1})
+		}
+	}
+	return vectors, nil
+}
+
+func TestParseMemoryDecision(t *testing.T) {
+	t.Parallel()
+
+	decision, err := parseMemoryDecision("```json\n{\"should_store\":true,\"memory_text\":\"User prefers UTC\",\"reason\":\"durable preference\"}\n```")
+	if err != nil {
+		t.Fatalf("parseMemoryDecision returned error: %v", err)
+	}
+	if !decision.ShouldStore {
+		t.Fatal("expected should_store=true")
+	}
+	if decision.MemoryText != "User prefers UTC" {
+		t.Fatalf("unexpected memory text %q", decision.MemoryText)
+	}
+}
+
+func TestChunkText(t *testing.T) {
+	t.Parallel()
+
+	chunks := chunkText("abcdefghijklmnopqrstuvwxyz", 10, 2)
+	if len(chunks) < 3 {
+		t.Fatalf("expected multiple chunks, got %d", len(chunks))
+	}
+	if chunks[0] != "abcdefghij" {
+		t.Fatalf("unexpected first chunk %q", chunks[0])
+	}
+}
+
+func TestSaveExplicitMemoryAndRetrievePrompt(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Config{
+		SQLitePath:           filepath.Join(t.TempDir(), "greg.db"),
+		RAGTopK:              6,
+		RAGChunkSizeChars:    1200,
+		RAGChunkOverlapChars: 200,
+		PDFMaxBytes:          1024 * 1024,
+	}
+
+	service, err := NewService(cfg, fakeEmbedder{}, nil, slog.Default())
+	if err != nil {
+		t.Fatalf("NewService returned error: %v", err)
+	}
+	defer service.Close()
+
+	ctx := context.Background()
+	if err := service.SaveExplicitMemory(ctx, "guild-1", "user-1", "msg-1", "User's favorite color is blue."); err != nil {
+		t.Fatalf("SaveExplicitMemory returned error: %v", err)
+	}
+
+	prompt, err := service.RetrievePrompt(ctx, "guild-1", "What color does the user like?")
+	if err != nil {
+		t.Fatalf("RetrievePrompt returned error: %v", err)
+	}
+	if !strings.Contains(prompt, "favorite color is blue") {
+		t.Fatalf("expected retrieved memory in prompt, got %q", prompt)
+	}
+	if !strings.Contains(prompt, "EXPLICIT_MEMORY") {
+		t.Fatalf("expected explicit memory marker, got %q", prompt)
+	}
+}

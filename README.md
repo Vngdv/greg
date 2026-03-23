@@ -11,6 +11,8 @@
 - Includes image attachments and embed images in the OpenRouter context when present.
 - Walks the full reply chain and includes all earlier messages in order when the mention is posted in a reply thread.
 - Exposes the current server's custom emojis to the model so replies can use valid emoji tokens from that guild.
+- Supports long-term per-server memory and PDF-backed RAG using a local SQLite database on disk.
+- Supports `remember` for explicit long-term memory and `index this pdf` for PDF ingestion directly from Discord.
 - Enables OpenRouter web search automatically for `x-ai/grok-*` models unless you explicitly disable it.
 - Replies in-thread to the triggering Discord message.
 
@@ -21,6 +23,7 @@ Required variables:
 - `DISCORD_BOT_TOKEN`
 - `OPENROUTER_API_KEY`
 - `OPENROUTER_MODEL`
+- `OPENROUTER_EMBEDDING_MODEL`
 - `GREG_SYSTEM_PROMPT`
 
 Optional variables:
@@ -29,6 +32,10 @@ Optional variables:
 - `OPENROUTER_BASE_URL` if you need to override the API base URL
 - `OPENROUTER_ENABLE_WEB_SEARCH` to force web search on or off
 - `OPENROUTER_WEB_SEARCH_ENGINE` to override the OpenRouter web plugin engine; defaults to `native`
+- `SQLITE_PATH` to control where the local SQLite database is stored
+- `RAG_TOP_K` to control how many retrieved items are injected
+- `RAG_CHUNK_SIZE_CHARS` and `RAG_CHUNK_OVERLAP_CHARS` to control PDF chunking
+- `PDF_MAX_BYTES` to cap uploaded PDF size
 
 ## Local Run
 
@@ -63,11 +70,13 @@ fly secrets set \
   DISCORD_BOT_TOKEN=... \
   OPENROUTER_API_KEY=... \
   OPENROUTER_MODEL=... \
+  OPENROUTER_EMBEDDING_MODEL=... \
   GREG_SYSTEM_PROMPT='You are greg.'
 ```
 
-3. Adjust `app` in `fly.toml` if `greg` is not available.
-4. Deploy with `fly deploy`.
+3. Create the volume once: `fly volumes create greg_data --region fra --size 3`
+4. Adjust `app` in `fly.toml` if `greg` is not available.
+5. Deploy with `fly deploy`.
 
 ## GitHub Actions
 
@@ -83,6 +92,7 @@ Required GitHub secret:
 - `DISCORD_BOT_TOKEN`
 - `OPENROUTER_API_KEY`
 - `OPENROUTER_MODEL` as a GitHub Variable or Secret
+- `OPENROUTER_EMBEDDING_MODEL` as a GitHub Variable or Secret
 - `GREG_SYSTEM_PROMPT` as a GitHub Variable or Secret
 
 Recommended repository setup:

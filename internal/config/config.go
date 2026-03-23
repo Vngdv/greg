@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,10 +22,16 @@ type Config struct {
 	DiscordBotToken           string
 	OpenRouterAPIKey          string
 	OpenRouterModel           string
+	OpenRouterEmbeddingModel  string
 	SystemPrompt              string
 	OpenRouterBaseURL         string
 	OpenRouterEnableWebSearch bool
 	OpenRouterWebSearchEngine string
+	SQLitePath                string
+	RAGTopK                   int
+	RAGChunkSizeChars         int
+	RAGChunkOverlapChars      int
+	PDFMaxBytes               int64
 	LogLevel                  slog.Level
 	RequestTimeout            time.Duration
 	ShutdownTimeout           time.Duration
@@ -35,10 +42,16 @@ func Load() (Config, error) {
 		DiscordBotToken:           strings.TrimSpace(os.Getenv("DISCORD_BOT_TOKEN")),
 		OpenRouterAPIKey:          strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")),
 		OpenRouterModel:           strings.TrimSpace(os.Getenv("OPENROUTER_MODEL")),
+		OpenRouterEmbeddingModel:  strings.TrimSpace(os.Getenv("OPENROUTER_EMBEDDING_MODEL")),
 		SystemPrompt:              strings.TrimSpace(os.Getenv("GREG_SYSTEM_PROMPT")),
 		OpenRouterBaseURL:         valueOrDefault("OPENROUTER_BASE_URL", defaultOpenRouterBaseURL),
 		OpenRouterEnableWebSearch: parseWebSearchDefault(os.Getenv("OPENROUTER_ENABLE_WEB_SEARCH"), os.Getenv("OPENROUTER_MODEL")),
 		OpenRouterWebSearchEngine: valueOrDefault("OPENROUTER_WEB_SEARCH_ENGINE", "native"),
+		SQLitePath:                valueOrDefault("SQLITE_PATH", "./data/greg.db"),
+		RAGTopK:                   valueOrDefaultInt("RAG_TOP_K", 6),
+		RAGChunkSizeChars:         valueOrDefaultInt("RAG_CHUNK_SIZE_CHARS", 1200),
+		RAGChunkOverlapChars:      valueOrDefaultInt("RAG_CHUNK_OVERLAP_CHARS", 200),
+		PDFMaxBytes:               valueOrDefaultInt64("PDF_MAX_BYTES", 20*1024*1024),
 		LogLevel:                  parseLogLevel(os.Getenv("LOG_LEVEL")),
 		RequestTimeout:            defaultRequestTimeout,
 		ShutdownTimeout:           defaultShutdownTimeout,
@@ -53,6 +66,9 @@ func Load() (Config, error) {
 	}
 	if cfg.OpenRouterModel == "" {
 		missing = append(missing, "OPENROUTER_MODEL")
+	}
+	if cfg.OpenRouterEmbeddingModel == "" {
+		missing = append(missing, "OPENROUTER_EMBEDDING_MODEL")
 	}
 	if cfg.SystemPrompt == "" {
 		missing = append(missing, "GREG_SYSTEM_PROMPT")
@@ -83,6 +99,34 @@ func parseLogLevel(raw string) slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+func valueOrDefaultInt(key string, fallback int) int {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback
+	}
+
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+
+	return parsed
+}
+
+func valueOrDefaultInt64(key string, fallback int64) int64 {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback
+	}
+
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+
+	return parsed
 }
 
 func parseWebSearchDefault(raw, model string) bool {

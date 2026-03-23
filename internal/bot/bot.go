@@ -8,31 +8,50 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 
 	"greg/internal/config"
 	"greg/internal/openrouter"
+	"greg/internal/rag"
 )
 
 const (
 	discordMessageLimit = 2000
 	maxReplyChainDepth  = 12
 	maxGuildEmojis      = 100
+	commandRemember     = "remember"
+	commandIndexPDF     = "index this pdf"
 )
 
 type completer interface {
 	Complete(ctx context.Context, messages []openrouter.Message) (string, error)
 }
 
+type memoryStore interface {
+	RetrievePrompt(ctx context.Context, guildID, query string) (string, error)
+	SaveExplicitMemory(ctx context.Context, guildID, userID, messageID, content string) error
+	MaybeStoreConversationMemory(ctx context.Context, guildID, userID, messageID, userText, botReply string) error
+	IngestPDF(ctx context.Context, guildID, userID, messageID, title, sourceURL string) (rag.IngestResult, error)
+}
+
+type commandInfo struct {
+	remember     bool
+	indexPDF     bool
+	rememberText string
+	queryText    string
+}
+
 type Bot struct {
 	session      *discordgo.Session
 	client       completer
+	memory       memoryStore
 	logger       *slog.Logger
 	systemPrompt string
 }
 
-func New(cfg config.Config, client completer, logger *slog.Logger) (*Bot, error) {
+func New(cfg config.Config, client completer, memory memoryStore, logger *slog.Logger) (*Bot, error) {
 	session, err := discordgo.New("Bot " + cfg.DiscordBotToken)
 	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
@@ -43,6 +62,7 @@ func New(cfg config.Config, client completer, logger *slog.Logger) (*Bot, error)
 	b := &Bot{
 		session:      session,
 		client:       client,
+		memory:       memory,
 		logger:       logger,
 		systemPrompt: cfg.SystemPrompt,
 	}
@@ -73,7 +93,68 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 		b.logger.Debug("send typing indicator", "error", err)
 	}
 
-	contextMessages, err := b.buildContextMessages(s, event.Message)
+	command := parseCommand(event.Message.Content)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	var notes []string
+	var responsePrefix string
+
+	if command.remember {
+		rememberText := command.rememberText
+		if rememberText == "" && event.Message.ReferencedMessage != nil {
+			rememberText = renderMessageContext(event.Message.ReferencedMessage)
+		}
+		if rememberText == "" {
+			if err := b.replyPlain(s, event.Message, "Tell me what to remember after `remember`, or reply to a message and say `remember`."); err != nil {
+				b.logger.Error("reply remember usage", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+			}
+			return
+		}
+		if err := b.memory.SaveExplicitMemory(ctx, event.GuildID, event.Author.ID, event.ID, rememberText); err != nil {
+			b.logger.Error("save explicit memory", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+			if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
+				b.logger.Error("reply with error", "channel_id", event.ChannelID, "message_id", event.ID, "error", sendErr)
+			}
+			return
+		}
+		notes = append(notes, "Saved that to long-term memory.")
+	}
+
+	if command.indexPDF {
+		ingestNotes, err := b.ingestMessagePDFs(ctx, event.Message)
+		if err != nil {
+			b.logger.Error("ingest pdf", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+			if err := b.replyPlain(s, event.Message, "I couldn't index that PDF. Make sure the message has a text-extractable PDF attachment."); err != nil {
+				b.logger.Error("reply pdf error", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+			}
+			return
+		}
+		if len(ingestNotes) == 0 {
+			if err := b.replyPlain(s, event.Message, "Attach a PDF and say `index this pdf` to add it to the server knowledge base."); err != nil {
+				b.logger.Error("reply pdf usage", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+			}
+			return
+		}
+		notes = append(notes, ingestNotes...)
+	}
+
+	responsePrefix = strings.Join(notes, "\n")
+
+	queryText := buildRetrievalQuery(resolveReplyChain(s, event.Message), event.Message, command.queryText)
+	retrievedPrompt, err := b.memory.RetrievePrompt(ctx, event.GuildID, queryText)
+	if err != nil {
+		b.logger.Error("retrieve rag prompt", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+	}
+
+	if responsePrefix != "" && strings.TrimSpace(command.queryText) == "" && !shouldAnswerWithModel(event.Message, command) {
+		if err := b.replyPlain(s, event.Message, responsePrefix); err != nil {
+			b.logger.Error("reply command ack", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+		}
+		return
+	}
+
+	contextMessages, err := b.buildContextMessages(s, event.Message, retrievedPrompt)
 	if err != nil {
 		b.logger.Error("build context", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
 		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
@@ -89,6 +170,11 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 			b.logger.Error("reply with error", "channel_id", event.ChannelID, "message_id", event.ID, "error", sendErr)
 		}
 		return
+	}
+
+	response = strings.TrimSpace(response)
+	if responsePrefix != "" {
+		response = strings.TrimSpace(responsePrefix + "\n\n" + response)
 	}
 
 	for _, chunk := range splitDiscordMessage(response) {
@@ -107,15 +193,23 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 			return
 		}
 	}
+
+	if !command.remember && queryText != "" {
+		go b.maybeStoreConversationMemory(event.Message, queryText, response)
+	}
 }
 
-func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message) ([]openrouter.Message, error) {
+func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message, retrievedPrompt string) ([]openrouter.Message, error) {
 	if msg == nil {
 		return nil, errors.New("message was nil")
 	}
 
 	messages := []openrouter.Message{
 		openrouter.TextMessage("system", b.systemPrompt),
+	}
+
+	if strings.TrimSpace(retrievedPrompt) != "" {
+		messages = append(messages, openrouter.TextMessage("system", retrievedPrompt))
 	}
 
 	if guildEmojiMessage, ok := buildGuildEmojiContextMessage(s, msg.GuildID); ok {
@@ -129,6 +223,118 @@ func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message)
 	messages = append(messages, openrouter.PartsMessage("user", formatMentionMessageParts(msg)))
 
 	return messages, nil
+}
+
+func (b *Bot) ingestMessagePDFs(ctx context.Context, msg *discordgo.Message) ([]string, error) {
+	if msg == nil {
+		return nil, nil
+	}
+
+	var notes []string
+	for _, attachment := range msg.Attachments {
+		if !isPDFAttachment(attachment) {
+			continue
+		}
+
+		result, err := b.memory.IngestPDF(ctx, msg.GuildID, authorID(msg), msg.ID, attachment.Filename, attachment.URL)
+		if err != nil {
+			return nil, err
+		}
+		if result.AlreadyExists {
+			notes = append(notes, fmt.Sprintf("`%s` was already indexed.", result.Title))
+			continue
+		}
+		notes = append(notes, fmt.Sprintf("Indexed `%s` into %d chunks.", result.Title, result.ChunkCount))
+	}
+
+	return notes, nil
+}
+
+func (b *Bot) maybeStoreConversationMemory(msg *discordgo.Message, queryText, response string) {
+	if msg == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	if err := b.memory.MaybeStoreConversationMemory(ctx, msg.GuildID, authorID(msg), msg.ID, queryText, response); err != nil {
+		b.logger.Debug("auto memory skipped", "message_id", msg.ID, "error", err)
+	}
+}
+
+func buildRetrievalQuery(chain []*discordgo.Message, msg *discordgo.Message, override string) string {
+	if override = strings.TrimSpace(override); override != "" {
+		return override
+	}
+
+	var parts []string
+	for _, item := range chain {
+		if item == nil {
+			continue
+		}
+		if text := strings.TrimSpace(item.Content); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	if msg != nil {
+		if text := strings.TrimSpace(msg.Content); text != "" {
+			parts = append(parts, text)
+		}
+	}
+
+	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
+
+func parseCommand(content string) commandInfo {
+	clean := strings.TrimSpace(stripLeadingMentionTokens(content))
+	lower := strings.ToLower(clean)
+
+	switch {
+	case strings.HasPrefix(lower, commandIndexPDF):
+		return commandInfo{
+			indexPDF:  true,
+			queryText: strings.TrimSpace(clean[len(commandIndexPDF):]),
+		}
+	case strings.HasPrefix(lower, commandRemember):
+		return commandInfo{
+			remember:     true,
+			rememberText: strings.TrimSpace(clean[len(commandRemember):]),
+		}
+	default:
+		return commandInfo{}
+	}
+}
+
+func shouldAnswerWithModel(msg *discordgo.Message, command commandInfo) bool {
+	if strings.TrimSpace(command.queryText) != "" {
+		return true
+	}
+
+	if !command.indexPDF {
+		return false
+	}
+
+	return strings.TrimSpace(stripLeadingMentionTokens(msg.Content)) != commandIndexPDF
+}
+
+func stripLeadingMentionTokens(content string) string {
+	content = strings.TrimSpace(content)
+	for strings.HasPrefix(content, "<@") {
+		end := strings.Index(content, ">")
+		if end == -1 {
+			break
+		}
+		content = strings.TrimSpace(content[end+1:])
+	}
+	return content
+}
+
+func authorID(msg *discordgo.Message) string {
+	if msg == nil || msg.Author == nil {
+		return ""
+	}
+	return msg.Author.ID
 }
 
 func resolveReferencedMessage(s *discordgo.Session, msg *discordgo.Message) *discordgo.Message {
@@ -480,6 +686,16 @@ func isImageAttachment(attachment *discordgo.MessageAttachment) bool {
 	}
 }
 
+func isPDFAttachment(attachment *discordgo.MessageAttachment) bool {
+	if attachment == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(attachment.ContentType), "application/pdf") {
+		return true
+	}
+	return strings.EqualFold(filepath.Ext(attachment.Filename), ".pdf")
+}
+
 func splitDiscordMessage(content string) []string {
 	content = strings.TrimSpace(content)
 	if content == "" {
@@ -508,8 +724,12 @@ func splitDiscordMessage(content string) []string {
 }
 
 func (b *Bot) replyWithError(s *discordgo.Session, msg *discordgo.Message) error {
+	return b.replyPlain(s, msg, "I couldn't reach my model right now. Try again in a moment.")
+}
+
+func (b *Bot) replyPlain(s *discordgo.Session, msg *discordgo.Message, content string) error {
 	_, err := s.ChannelMessageSendComplex(msg.ChannelID, &discordgo.MessageSend{
-		Content: "I couldn't reach my model right now. Try again in a moment.",
+		Content: content,
 		Reference: &discordgo.MessageReference{
 			MessageID: msg.ID,
 			ChannelID: msg.ChannelID,
