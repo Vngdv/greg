@@ -1,12 +1,12 @@
 # greg
 
-`greg` is a Discord bot written in Go. It only responds when it is explicitly mentioned in a guild channel, and it sends OpenRouter the mention message plus the replied-to message as context when one exists.
+`greg` is a Discord bot written in Go. It only responds when it is explicitly mentioned in a guild channel, either by direct bot mention or by mentioning the bot's own managed role, and it sends OpenRouter the mention message plus the replied-to message as context when one exists.
 
 ## Behavior
 
 - Ignores DMs.
 - Ignores messages from bots.
-- Ignores messages that do not mention the bot user.
+- Ignores messages that do not explicitly mention the bot user or the bot's own managed role.
 - Includes the full mention message, including `@greg`, in the OpenRouter request.
 - Includes image attachments and embed images in the OpenRouter context when present.
 - Walks the full reply chain and includes all earlier messages in order when the mention is posted in a reply thread.

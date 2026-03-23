@@ -62,7 +62,7 @@ func (b *Bot) Close(_ context.Context) error {
 
 func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCreate) {
 	botUser := s.State.User
-	if !shouldHandleMessage(event, botUser) {
+	if !shouldHandleMessage(s, event, botUser) {
 		if botUser == nil {
 			b.logger.Warn("discord state user unavailable")
 		}
@@ -183,23 +183,14 @@ func resolveReplyChain(s *discordgo.Session, msg *discordgo.Message) []*discordg
 	return chain
 }
 
-func buildGuildEmojiContextMessage(s *discordgo.Session, guildID string) (openrouter.Message, bool) {
-	emojis := resolveGuildEmojis(s, guildID)
-	if len(emojis) == 0 {
-		return openrouter.Message{}, false
-	}
-
-	return openrouter.TextMessage("system", formatGuildEmojiContext(emojis)), true
-}
-
-func resolveGuildEmojis(s *discordgo.Session, guildID string) []*discordgo.Emoji {
+func resolveGuild(s *discordgo.Session, guildID string) *discordgo.Guild {
 	if s == nil || guildID == "" {
 		return nil
 	}
 
 	if s.State != nil {
 		if guild, err := s.State.Guild(guildID); err == nil && guild != nil {
-			return guild.Emojis
+			return guild
 		}
 	}
 
@@ -212,6 +203,46 @@ func resolveGuildEmojis(s *discordgo.Session, guildID string) []*discordgo.Emoji
 		return nil
 	}
 
+	return guild
+}
+
+func resolveGuildMember(s *discordgo.Session, guildID, userID string) *discordgo.Member {
+	if s == nil || guildID == "" || userID == "" {
+		return nil
+	}
+
+	if s.State != nil {
+		if member, err := s.State.Member(guildID, userID); err == nil && member != nil {
+			return member
+		}
+	}
+
+	if s.Client == nil || s.Ratelimiter == nil {
+		return nil
+	}
+
+	member, err := s.GuildMember(guildID, userID)
+	if err != nil || member == nil {
+		return nil
+	}
+
+	return member
+}
+
+func buildGuildEmojiContextMessage(s *discordgo.Session, guildID string) (openrouter.Message, bool) {
+	emojis := resolveGuildEmojis(s, guildID)
+	if len(emojis) == 0 {
+		return openrouter.Message{}, false
+	}
+
+	return openrouter.TextMessage("system", formatGuildEmojiContext(emojis)), true
+}
+
+func resolveGuildEmojis(s *discordgo.Session, guildID string) []*discordgo.Emoji {
+	guild := resolveGuild(s, guildID)
+	if guild == nil {
+		return nil
+	}
 	return guild.Emojis
 }
 
@@ -286,8 +317,8 @@ func mentionsUser(msg *discordgo.Message, userID string) bool {
 	return false
 }
 
-func shouldHandleMessage(event *discordgo.MessageCreate, botUser *discordgo.User) bool {
-	if event == nil || event.Author == nil || botUser == nil {
+func shouldHandleMessage(s *discordgo.Session, event *discordgo.MessageCreate, botUser *discordgo.User) bool {
+	if event == nil || event.Author == nil || botUser == nil || event.Message == nil {
 		return false
 	}
 	if event.Author.Bot {
@@ -297,7 +328,61 @@ func shouldHandleMessage(event *discordgo.MessageCreate, botUser *discordgo.User
 		return false
 	}
 
-	return mentionsUser(event.Message, botUser.ID)
+	if mentionsUser(event.Message, botUser.ID) {
+		return true
+	}
+
+	return mentionsBotRole(s, event.Message, botUser.ID)
+}
+
+func mentionsBotRole(s *discordgo.Session, msg *discordgo.Message, botUserID string) bool {
+	if msg == nil || botUserID == "" || len(msg.MentionRoles) == 0 {
+		return false
+	}
+
+	roleIDs := resolveBotRoleIDs(s, msg.GuildID, botUserID)
+	if len(roleIDs) == 0 {
+		return false
+	}
+
+	mentioned := make(map[string]struct{}, len(msg.MentionRoles))
+	for _, roleID := range msg.MentionRoles {
+		if roleID != "" {
+			mentioned[roleID] = struct{}{}
+		}
+	}
+
+	for _, roleID := range roleIDs {
+		if _, ok := mentioned[roleID]; ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+func resolveBotRoleIDs(s *discordgo.Session, guildID, botUserID string) []string {
+	guild := resolveGuild(s, guildID)
+	member := resolveGuildMember(s, guildID, botUserID)
+	if guild == nil || member == nil || len(member.Roles) == 0 {
+		return nil
+	}
+
+	roleByID := make(map[string]*discordgo.Role, len(guild.Roles))
+	for _, role := range guild.Roles {
+		if role != nil && role.ID != "" {
+			roleByID[role.ID] = role
+		}
+	}
+
+	var botRoleIDs []string
+	for _, roleID := range member.Roles {
+		if role, ok := roleByID[roleID]; ok && role.Managed {
+			botRoleIDs = append(botRoleIDs, roleID)
+		}
+	}
+
+	return botRoleIDs
 }
 
 func formatReferencedMessageParts(msg *discordgo.Message) []openrouter.ContentPart {

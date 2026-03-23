@@ -31,6 +31,15 @@ func TestShouldHandleMessage(t *testing.T) {
 	t.Parallel()
 
 	botUser := &discordgo.User{ID: "greg-id"}
+	session := newSessionWithGuildState("guild-1", []*discordgo.Emoji{}, []*discordgo.Role{
+		{ID: "bot-role", Name: "Greg", Managed: true},
+		{ID: "other-role", Name: "Other", Managed: false},
+	}, []*discordgo.Member{
+		{
+			User:  botUser,
+			Roles: []string{"bot-role"},
+		},
+	})
 
 	valid := &discordgo.MessageCreate{
 		Message: &discordgo.Message{
@@ -42,8 +51,30 @@ func TestShouldHandleMessage(t *testing.T) {
 		},
 	}
 
-	if !shouldHandleMessage(valid, botUser) {
+	if !shouldHandleMessage(session, valid, botUser) {
 		t.Fatal("expected valid guild mention to be handled")
+	}
+
+	roleMention := &discordgo.MessageCreate{
+		Message: &discordgo.Message{
+			GuildID:      "guild-1",
+			Author:       &discordgo.User{ID: "user-1"},
+			MentionRoles: []string{"bot-role"},
+		},
+	}
+	if !shouldHandleMessage(session, roleMention, botUser) {
+		t.Fatal("expected managed bot role mention to be handled")
+	}
+
+	otherRoleMention := &discordgo.MessageCreate{
+		Message: &discordgo.Message{
+			GuildID:      "guild-1",
+			Author:       &discordgo.User{ID: "user-1"},
+			MentionRoles: []string{"other-role"},
+		},
+	}
+	if shouldHandleMessage(session, otherRoleMention, botUser) {
+		t.Fatal("did not expect unrelated role mention to be handled")
 	}
 
 	dm := &discordgo.MessageCreate{
@@ -54,7 +85,7 @@ func TestShouldHandleMessage(t *testing.T) {
 			},
 		},
 	}
-	if shouldHandleMessage(dm, botUser) {
+	if shouldHandleMessage(session, dm, botUser) {
 		t.Fatal("did not expect DM to be handled")
 	}
 
@@ -67,7 +98,7 @@ func TestShouldHandleMessage(t *testing.T) {
 			},
 		},
 	}
-	if shouldHandleMessage(botAuthored, botUser) {
+	if shouldHandleMessage(session, botAuthored, botUser) {
 		t.Fatal("did not expect bot-authored message to be handled")
 	}
 }
@@ -292,11 +323,20 @@ func messageTextContent(t *testing.T, message openrouter.Message) string {
 }
 
 func newSessionWithGuildEmojis(guildID string, emojis []*discordgo.Emoji) *discordgo.Session {
+	return newSessionWithGuildState(guildID, emojis, nil, nil)
+}
+
+func newSessionWithGuildState(guildID string, emojis []*discordgo.Emoji, roles []*discordgo.Role, members []*discordgo.Member) *discordgo.Session {
 	state := discordgo.NewState()
 	state.GuildAdd(&discordgo.Guild{
 		ID:     guildID,
 		Emojis: emojis,
+		Roles:  roles,
 	})
+	for _, member := range members {
+		member.GuildID = guildID
+		_ = state.MemberAdd(member)
+	}
 
 	return &discordgo.Session{State: state}
 }
