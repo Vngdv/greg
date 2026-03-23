@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bwmarrin/discordgo"
@@ -74,6 +75,10 @@ func TestShouldHandleMessage(t *testing.T) {
 func TestBuildContextMessagesIncludesReplyAndMention(t *testing.T) {
 	t.Parallel()
 
+	session := newSessionWithGuildEmojis("guild-1", []*discordgo.Emoji{
+		{Name: "party", ID: "123"},
+	})
+
 	b := &Bot{
 		systemPrompt: "You are greg.",
 	}
@@ -92,20 +97,26 @@ func TestBuildContextMessagesIncludesReplyAndMention(t *testing.T) {
 		ReferencedMessage: reply,
 	}
 
-	messages, err := b.buildContextMessages(&discordgo.Session{}, msg)
+	msg.GuildID = "guild-1"
+
+	messages, err := b.buildContextMessages(session, msg)
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
 
-	if len(messages) != 3 {
-		t.Fatalf("expected 3 messages, got %d", len(messages))
+	if len(messages) != 4 {
+		t.Fatalf("expected 4 messages, got %d", len(messages))
 	}
 
-	if got, want := messageTextContent(t, messages[1]), "Earlier reply chain message:\nAuthor: alice\nContent: This is the replied-to message."; got != want {
+	if got := messageTextContent(t, messages[1]); !strings.Contains(got, "party => <:party:123>") {
+		t.Fatalf("expected emoji context, got %q", got)
+	}
+
+	if got, want := messageTextContent(t, messages[2]), "Earlier reply chain message:\nAuthor: alice\nContent: This is the replied-to message."; got != want {
 		t.Fatalf("expected replied context %q, got %q", want, got)
 	}
 
-	if got, want := messageTextContent(t, messages[2]), "Mention message:\nAuthor: bob\nContent: Hey @greg can you help?"; got != want {
+	if got, want := messageTextContent(t, messages[3]), "Mention message:\nAuthor: bob\nContent: Hey @greg can you help?"; got != want {
 		t.Fatalf("expected mention context %q, got %q", want, got)
 	}
 }
@@ -139,6 +150,8 @@ func TestBuildContextMessagesWithoutReplyUsesMentionOnly(t *testing.T) {
 func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 	t.Parallel()
 
+	session := newSessionWithGuildEmojis("guild-1", nil)
+
 	b := &Bot{
 		systemPrompt: "You are greg.",
 	}
@@ -161,6 +174,7 @@ func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 
 	msg := &discordgo.Message{
 		ID:      "mention",
+		GuildID: "guild-1",
 		Content: "@greg latest reply",
 		Author:  &discordgo.User{Username: "carol"},
 		MessageReference: &discordgo.MessageReference{
@@ -169,7 +183,7 @@ func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 		ReferencedMessage: reply,
 	}
 
-	messages, err := b.buildContextMessages(&discordgo.Session{}, msg)
+	messages, err := b.buildContextMessages(session, msg)
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -230,6 +244,25 @@ func TestBuildContextMessagesIncludesImageParts(t *testing.T) {
 	}
 }
 
+func TestFormatGuildEmojiContext(t *testing.T) {
+	t.Parallel()
+
+	got := formatGuildEmojiContext([]*discordgo.Emoji{
+		{Name: "wave", ID: "2"},
+		{Name: "dance", ID: "1", Animated: true},
+	})
+
+	if !strings.Contains(got, "dance => <a:dance:1>") {
+		t.Fatalf("expected animated emoji token, got %q", got)
+	}
+	if !strings.Contains(got, "wave => <:wave:2>") {
+		t.Fatalf("expected static emoji token, got %q", got)
+	}
+	if !strings.Contains(got, "Do not invent custom emoji IDs") {
+		t.Fatalf("expected usage guidance, got %q", got)
+	}
+}
+
 func TestSplitDiscordMessage(t *testing.T) {
 	t.Parallel()
 
@@ -256,4 +289,14 @@ func messageTextContent(t *testing.T, message openrouter.Message) string {
 	}
 
 	return text
+}
+
+func newSessionWithGuildEmojis(guildID string, emojis []*discordgo.Emoji) *discordgo.Session {
+	state := discordgo.NewState()
+	state.GuildAdd(&discordgo.Guild{
+		ID:     guildID,
+		Emojis: emojis,
+	})
+
+	return &discordgo.Session{State: state}
 }

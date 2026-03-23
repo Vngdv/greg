@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/bwmarrin/discordgo"
@@ -17,6 +18,7 @@ import (
 const (
 	discordMessageLimit = 2000
 	maxReplyChainDepth  = 12
+	maxGuildEmojis      = 100
 )
 
 type completer interface {
@@ -116,6 +118,10 @@ func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message)
 		openrouter.TextMessage("system", b.systemPrompt),
 	}
 
+	if guildEmojiMessage, ok := buildGuildEmojiContextMessage(s, msg.GuildID); ok {
+		messages = append(messages, guildEmojiMessage)
+	}
+
 	for _, referenced := range resolveReplyChain(s, msg) {
 		messages = append(messages, openrouter.PartsMessage("user", formatReferencedMessageParts(referenced)))
 	}
@@ -175,6 +181,95 @@ func resolveReplyChain(s *discordgo.Session, msg *discordgo.Message) []*discordg
 	}
 
 	return chain
+}
+
+func buildGuildEmojiContextMessage(s *discordgo.Session, guildID string) (openrouter.Message, bool) {
+	emojis := resolveGuildEmojis(s, guildID)
+	if len(emojis) == 0 {
+		return openrouter.Message{}, false
+	}
+
+	return openrouter.TextMessage("system", formatGuildEmojiContext(emojis)), true
+}
+
+func resolveGuildEmojis(s *discordgo.Session, guildID string) []*discordgo.Emoji {
+	if s == nil || guildID == "" {
+		return nil
+	}
+
+	if s.State != nil {
+		if guild, err := s.State.Guild(guildID); err == nil && guild != nil {
+			return guild.Emojis
+		}
+	}
+
+	if s.Client == nil || s.Ratelimiter == nil {
+		return nil
+	}
+
+	guild, err := s.Guild(guildID)
+	if err != nil || guild == nil {
+		return nil
+	}
+
+	return guild.Emojis
+}
+
+func formatGuildEmojiContext(emojis []*discordgo.Emoji) string {
+	if len(emojis) == 0 {
+		return ""
+	}
+
+	sorted := append([]*discordgo.Emoji(nil), emojis...)
+	sort.Slice(sorted, func(i, j int) bool {
+		left := ""
+		right := ""
+		if sorted[i] != nil {
+			left = strings.ToLower(sorted[i].Name)
+		}
+		if sorted[j] != nil {
+			right = strings.ToLower(sorted[j].Name)
+		}
+		return left < right
+	})
+
+	var builder strings.Builder
+	builder.WriteString("Server custom emojis available for this reply. Use the exact Discord emoji token when it fits naturally:\n")
+
+	count := 0
+	for _, emoji := range sorted {
+		if emoji == nil || emoji.ID == "" || strings.TrimSpace(emoji.Name) == "" {
+			continue
+		}
+		if count >= maxGuildEmojis {
+			builder.WriteString("- (truncated; more custom emojis exist in this server)\n")
+			break
+		}
+		builder.WriteString("- ")
+		builder.WriteString(emoji.Name)
+		builder.WriteString(" => ")
+		builder.WriteString(renderEmojiToken(emoji))
+		builder.WriteByte('\n')
+		count++
+	}
+
+	if count == 0 {
+		return ""
+	}
+
+	builder.WriteString("Do not invent custom emoji IDs. If none of these fit, reply without a custom emoji.")
+	return strings.TrimSpace(builder.String())
+}
+
+func renderEmojiToken(emoji *discordgo.Emoji) string {
+	if emoji == nil {
+		return ""
+	}
+	prefix := ":"
+	if emoji.Animated {
+		prefix = "a:"
+	}
+	return "<" + prefix + emoji.Name + ":" + emoji.ID + ">"
 }
 
 func mentionsUser(msg *discordgo.Message, userID string) bool {

@@ -10,6 +10,7 @@
 - Includes the full mention message, including `@greg`, in the OpenRouter request.
 - Includes image attachments and embed images in the OpenRouter context when present.
 - Walks the full reply chain and includes all earlier messages in order when the mention is posted in a reply thread.
+- Exposes the current server's custom emojis to the model so replies can use valid emoji tokens from that guild.
 - Enables OpenRouter web search automatically for `x-ai/grok-*` models unless you explicitly disable it.
 - Replies in-thread to the triggering Discord message.
 
