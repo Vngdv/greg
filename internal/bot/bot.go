@@ -27,6 +27,11 @@ const (
 
 type completer interface {
 	Complete(ctx context.Context, messages []openrouter.Message) (string, error)
+	Chat(ctx context.Context, messages []openrouter.Message, tools []openrouter.ToolDefinition) (openrouter.ChatResult, error)
+}
+
+type pollSender interface {
+	ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error)
 }
 
 type memoryStore interface {
@@ -62,6 +67,7 @@ type Bot struct {
 	version      string
 	ownerID      string
 	startedAt    time.Time
+	pollSender   pollSender
 }
 
 func New(cfg config.Config, client completer, memory memoryStore, logger *slog.Logger) (*Bot, error) {
@@ -81,6 +87,7 @@ func New(cfg config.Config, client completer, memory memoryStore, logger *slog.L
 		model:        cfg.OpenRouterModel,
 		version:      cfg.Version,
 		ownerID:      cfg.OwnerDiscordID,
+		pollSender:   session,
 	}
 
 	session.AddHandler(b.onMessageCreate)
@@ -188,7 +195,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 		return
 	}
 
-	response, err := b.client.Complete(context.Background(), contextMessages)
+	response, err := b.completeConversationWithTools(ctx, event.Message, contextMessages)
 	if err != nil {
 		b.logger.Error("complete message", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
 		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {

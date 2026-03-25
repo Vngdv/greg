@@ -1,0 +1,137 @@
+package bot
+
+import (
+	"context"
+	"log/slog"
+	"testing"
+
+	"github.com/bwmarrin/discordgo"
+
+	"greg/internal/openrouter"
+)
+
+type fakeToolClient struct {
+	results []openrouter.ChatResult
+	err     error
+	calls   int
+	tools   [][]openrouter.ToolDefinition
+}
+
+func (f *fakeToolClient) Complete(_ context.Context, _ []openrouter.Message) (string, error) {
+	return "", nil
+}
+
+func (f *fakeToolClient) Chat(_ context.Context, _ []openrouter.Message, tools []openrouter.ToolDefinition) (openrouter.ChatResult, error) {
+	f.tools = append(f.tools, tools)
+	if f.err != nil {
+		return openrouter.ChatResult{}, f.err
+	}
+	if f.calls >= len(f.results) {
+		return openrouter.ChatResult{}, nil
+	}
+	result := f.results[f.calls]
+	f.calls++
+	return result, nil
+}
+
+type fakePollSender struct {
+	channelID string
+	data      *discordgo.MessageSend
+}
+
+func (f *fakePollSender) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	f.channelID = channelID
+	f.data = data
+	return &discordgo.Message{ID: "poll-message"}, nil
+}
+
+func TestNormalizePollToolArgs(t *testing.T) {
+	t.Parallel()
+
+	args, err := normalizePollToolArgs(pollToolArgs{
+		Question:      "  Lunch? ",
+		Answers:       []string{" Yes ", "No"},
+		DurationHours: 12,
+	})
+	if err != nil {
+		t.Fatalf("normalizePollToolArgs returned error: %v", err)
+	}
+
+	if args.Question != "Lunch?" {
+		t.Fatalf("expected trimmed question, got %q", args.Question)
+	}
+	if args.DurationHours != 24 {
+		t.Fatalf("expected duration to normalize to 24, got %d", args.DurationHours)
+	}
+	if len(args.Answers) != 2 || args.Answers[0] != "Yes" {
+		t.Fatalf("unexpected answers: %#v", args.Answers)
+	}
+}
+
+func TestCompleteConversationWithToolsCreatesPollAndReturnsFinalText(t *testing.T) {
+	t.Parallel()
+
+	client := &fakeToolClient{
+		results: []openrouter.ChatResult{
+			{
+				ToolCalls: []openrouter.ToolCall{
+					{
+						ID:   "call-1",
+						Type: "function",
+						Function: openrouter.ToolFunctionCall{
+							Name:      createPollToolName,
+							Arguments: `{"question":"Lunch?","answers":["Pizza","Sushi"],"allow_multiselect":true}`,
+						},
+					},
+				},
+			},
+			{
+				Content: "Created the poll.",
+			},
+		},
+	}
+	sender := &fakePollSender{}
+
+	b := &Bot{
+		client:     client,
+		pollSender: sender,
+		logger:     slog.Default(),
+	}
+
+	response, err := b.completeConversationWithTools(context.Background(), &discordgo.Message{
+		ID:        "msg-1",
+		ChannelID: "channel-1",
+		GuildID:   "guild-1",
+	}, []openrouter.Message{
+		openrouter.TextMessage("system", "You are greg."),
+		openrouter.TextMessage("user", "make a poll"),
+	})
+	if err != nil {
+		t.Fatalf("completeConversationWithTools returned error: %v", err)
+	}
+
+	if response != "Created the poll." {
+		t.Fatalf("expected final response %q, got %q", "Created the poll.", response)
+	}
+	if sender.channelID != "channel-1" {
+		t.Fatalf("expected poll to be sent to channel-1, got %q", sender.channelID)
+	}
+	if sender.data == nil || sender.data.Poll == nil {
+		t.Fatal("expected poll payload to be sent")
+	}
+	if sender.data.Poll.Question.Text != "Lunch?" {
+		t.Fatalf("unexpected poll question %q", sender.data.Poll.Question.Text)
+	}
+	if !sender.data.Poll.AllowMultiselect {
+		t.Fatal("expected poll to allow multiselect")
+	}
+	if sender.data.Poll.Duration != defaultPollDuration {
+		t.Fatalf("expected default duration %d, got %d", defaultPollDuration, sender.data.Poll.Duration)
+	}
+	if sender.data.Reference == nil || sender.data.Reference.MessageID != "msg-1" {
+		t.Fatalf("expected poll reply reference to triggering message, got %#v", sender.data.Reference)
+	}
+	if len(client.tools) == 0 || len(client.tools[0]) != 1 || client.tools[0][0].Function.Name != createPollToolName {
+		t.Fatalf("expected poll tool to be exposed to the model, got %#v", client.tools)
+	}
+}

@@ -29,25 +29,34 @@ type Client struct {
 }
 
 type Message struct {
-	Role    string `json:"role"`
-	Content any    `json:"content"`
+	Role       string     `json:"role"`
+	Content    any        `json:"content"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 }
 
 type chatCompletionRequest struct {
-	Model    string         `json:"model"`
-	Messages []Message      `json:"messages"`
-	Plugins  []pluginConfig `json:"plugins,omitempty"`
+	Model    string           `json:"model"`
+	Messages []Message        `json:"messages"`
+	Plugins  []pluginConfig   `json:"plugins,omitempty"`
+	Tools    []ToolDefinition `json:"tools,omitempty"`
 }
 
 type chatCompletionResponse struct {
 	Choices []struct {
 		Message struct {
-			Content json.RawMessage `json:"content"`
+			Content   json.RawMessage `json:"content"`
+			ToolCalls []ToolCall      `json:"tool_calls,omitempty"`
 		} `json:"message"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+}
+
+type ChatResult struct {
+	Content   string
+	ToolCalls []ToolCall
 }
 
 type embeddingsRequest struct {
@@ -69,6 +78,28 @@ type ContentPart struct {
 	Type     string    `json:"type"`
 	Text     string    `json:"text,omitempty"`
 	ImageURL *ImageURL `json:"image_url,omitempty"`
+}
+
+type ToolDefinition struct {
+	Type     string       `json:"type"`
+	Function ToolFunction `json:"function"`
+}
+
+type ToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+type ToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function ToolFunctionCall `json:"function"`
+}
+
+type ToolFunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 type pluginConfig struct {
@@ -96,20 +127,35 @@ func NewClient(cfg config.Config, logger *slog.Logger) *Client {
 }
 
 func (c *Client) Complete(ctx context.Context, messages []Message) (string, error) {
+	result, err := c.Chat(ctx, messages, nil)
+	if err != nil {
+		return "", err
+	}
+
+	content := strings.TrimSpace(result.Content)
+	if content == "" {
+		return "", fmt.Errorf("openrouter response content was empty")
+	}
+
+	return content, nil
+}
+
+func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefinition) (ChatResult, error) {
 	payload := chatCompletionRequest{
 		Model:    c.model,
 		Messages: messages,
 		Plugins:  c.plugins(),
+		Tools:    tools,
 	}
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("marshal request: %w", err)
+		return ChatResult{}, fmt.Errorf("marshal request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+completionsPath, bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("create request: %w", err)
+		return ChatResult{}, fmt.Errorf("create request: %w", err)
 	}
 
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -118,43 +164,47 @@ func (c *Client) Complete(ctx context.Context, messages []Message) (string, erro
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("do request: %w", err)
+		return ChatResult{}, fmt.Errorf("do request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", fmt.Errorf("read response: %w", err)
+		return ChatResult{}, fmt.Errorf("read response: %w", err)
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		return "", fmt.Errorf("openrouter returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+		return ChatResult{}, fmt.Errorf("openrouter returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
 	}
 
 	var decoded chatCompletionResponse
 	if err := json.Unmarshal(responseBody, &decoded); err != nil {
-		return "", fmt.Errorf("decode response: %w", err)
+		return ChatResult{}, fmt.Errorf("decode response: %w", err)
 	}
 
 	if decoded.Error != nil && decoded.Error.Message != "" {
-		return "", fmt.Errorf("openrouter error: %s", decoded.Error.Message)
+		return ChatResult{}, fmt.Errorf("openrouter error: %s", decoded.Error.Message)
 	}
 
 	if len(decoded.Choices) == 0 {
-		return "", fmt.Errorf("openrouter response did not include any choices")
+		return ChatResult{}, fmt.Errorf("openrouter response did not include any choices")
 	}
 
 	content, err := extractContent(decoded.Choices[0].Message.Content)
 	if err != nil {
-		return "", err
+		return ChatResult{}, err
 	}
 
-	content = strings.TrimSpace(content)
-	if content == "" {
-		return "", fmt.Errorf("openrouter response content was empty")
+	result := ChatResult{
+		Content:   strings.TrimSpace(content),
+		ToolCalls: decoded.Choices[0].Message.ToolCalls,
 	}
 
-	return content, nil
+	if result.Content == "" && len(result.ToolCalls) == 0 {
+		return ChatResult{}, fmt.Errorf("openrouter response did not include content or tool calls")
+	}
+
+	return result, nil
 }
 
 func (c *Client) EmbedTexts(ctx context.Context, inputs []string) ([][]float64, error) {
@@ -217,6 +267,10 @@ func (c *Client) EmbedTexts(ctx context.Context, inputs []string) ([][]float64, 
 }
 
 func extractContent(raw json.RawMessage) (string, error) {
+	if trimmed := strings.TrimSpace(string(raw)); trimmed == "" || trimmed == "null" {
+		return "", nil
+	}
+
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
 		return text, nil
@@ -278,6 +332,22 @@ func ImageURLPart(url string) ContentPart {
 		ImageURL: &ImageURL{
 			URL: url,
 		},
+	}
+}
+
+func AssistantToolCallsMessage(content string, toolCalls []ToolCall) Message {
+	return Message{
+		Role:      "assistant",
+		Content:   strings.TrimSpace(content),
+		ToolCalls: toolCalls,
+	}
+}
+
+func ToolResultMessage(toolCallID, content string) Message {
+	return Message{
+		Role:       "tool",
+		ToolCallID: toolCallID,
+		Content:    content,
 	}
 }
 

@@ -104,3 +104,44 @@ func TestExtractContentSupportsTextParts(t *testing.T) {
 		t.Fatalf("expected %q, got %q", "hello world", got)
 	}
 }
+
+func TestChatParsesToolCallsWithNullContent(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Tools []ToolDefinition `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		if len(payload.Tools) != 1 || payload.Tools[0].Function.Name != "create_discord_poll" {
+			t.Fatalf("expected poll tool definition, got %#v", payload.Tools)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call-1","type":"function","function":{"name":"create_discord_poll","arguments":"{\"question\":\"Lunch?\",\"answers\":[\"Yes\",\"No\"]}"}}]}}]}`))
+	}))
+	defer server.Close()
+
+	client := NewTestClient(server.URL, "api-key", "test-model", 2*time.Second, slog.Default())
+
+	result, err := client.Chat(context.Background(), []Message{{Role: "user", Content: "make a poll"}}, []ToolDefinition{
+		{
+			Type: "function",
+			Function: ToolFunction{
+				Name: "create_discord_poll",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Chat returned error: %v", err)
+	}
+
+	if result.Content != "" {
+		t.Fatalf("expected empty content for tool call response, got %q", result.Content)
+	}
+	if len(result.ToolCalls) != 1 || result.ToolCalls[0].Function.Name != "create_discord_poll" {
+		t.Fatalf("expected parsed poll tool call, got %#v", result.ToolCalls)
+	}
+}
