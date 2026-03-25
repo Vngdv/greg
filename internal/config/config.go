@@ -24,6 +24,8 @@ type Config struct {
 	OpenRouterModel           string
 	OpenRouterEmbeddingModel  string
 	SystemPrompt              string
+	Version                   string
+	OwnerDiscordID            string
 	OpenRouterBaseURL         string
 	OpenRouterEnableWebSearch bool
 	OpenRouterWebSearchEngine string
@@ -44,6 +46,8 @@ func Load() (Config, error) {
 		OpenRouterModel:           strings.TrimSpace(os.Getenv("OPENROUTER_MODEL")),
 		OpenRouterEmbeddingModel:  strings.TrimSpace(os.Getenv("OPENROUTER_EMBEDDING_MODEL")),
 		SystemPrompt:              strings.TrimSpace(os.Getenv("GREG_SYSTEM_PROMPT")),
+		Version:                   valueOrDefault("VERSION", "dev"),
+		OwnerDiscordID:            valueOrDefault("BOT_OWNER_DISCORD_ID", "138701123564339201"),
 		OpenRouterBaseURL:         valueOrDefault("OPENROUTER_BASE_URL", defaultOpenRouterBaseURL),
 		OpenRouterEnableWebSearch: parseWebSearchDefault(os.Getenv("OPENROUTER_ENABLE_WEB_SEARCH"), os.Getenv("OPENROUTER_MODEL")),
 		OpenRouterWebSearchEngine: valueOrDefault("OPENROUTER_WEB_SEARCH_ENGINE", "native"),

@@ -89,3 +89,73 @@ func TestSaveExplicitMemoryAndRetrievePrompt(t *testing.T) {
 		t.Fatalf("expected explicit memory marker, got %q", prompt)
 	}
 }
+
+func TestPersonaLifecycle(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Config{
+		SQLitePath:           filepath.Join(t.TempDir(), "greg.db"),
+		RAGTopK:              6,
+		RAGChunkSizeChars:    1200,
+		RAGChunkOverlapChars: 200,
+		PDFMaxBytes:          1024 * 1024,
+	}
+
+	service, err := NewService(cfg, fakeEmbedder{}, nil, slog.Default())
+	if err != nil {
+		t.Fatalf("NewService returned error: %v", err)
+	}
+	defer service.Close()
+
+	ctx := context.Background()
+
+	persona, created, err := service.SavePersona(ctx, "guild-1", "Support", "You are a support-focused greg.")
+	if err != nil {
+		t.Fatalf("SavePersona returned error: %v", err)
+	}
+	if !created {
+		t.Fatal("expected persona to be created")
+	}
+
+	persona, err = service.UpdatePersonaPrompt(ctx, "guild-1", persona.ID, "You are an updated support-focused greg.")
+	if err != nil {
+		t.Fatalf("UpdatePersonaPrompt returned error: %v", err)
+	}
+	if !strings.Contains(persona.Prompt, "updated") {
+		t.Fatalf("expected updated prompt, got %q", persona.Prompt)
+	}
+
+	persona, err = service.SetActivePersona(ctx, "guild-1", "support")
+	if err != nil {
+		t.Fatalf("SetActivePersona returned error: %v", err)
+	}
+	if !persona.IsActive {
+		t.Fatal("expected active persona to be marked active")
+	}
+
+	prompt, activePersona, err := service.ResolvePersonaPrompt(ctx, "guild-1", "fallback")
+	if err != nil {
+		t.Fatalf("ResolvePersonaPrompt returned error: %v", err)
+	}
+	if activePersona == nil || activePersona.Name != "Support" {
+		t.Fatalf("expected active persona Support, got %#v", activePersona)
+	}
+	if !strings.Contains(prompt, "updated support-focused") {
+		t.Fatalf("expected active persona prompt, got %q", prompt)
+	}
+
+	if err := service.ResetActivePersona(ctx, "guild-1"); err != nil {
+		t.Fatalf("ResetActivePersona returned error: %v", err)
+	}
+
+	prompt, activePersona, err = service.ResolvePersonaPrompt(ctx, "guild-1", "fallback")
+	if err != nil {
+		t.Fatalf("ResolvePersonaPrompt after reset returned error: %v", err)
+	}
+	if activePersona != nil {
+		t.Fatalf("expected no active persona after reset, got %#v", activePersona)
+	}
+	if prompt != "fallback" {
+		t.Fatalf("expected fallback prompt after reset, got %q", prompt)
+	}
+}

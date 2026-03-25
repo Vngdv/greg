@@ -15,6 +15,8 @@
 - Supports `remember` for explicit long-term memory and `index this pdf` for PDF ingestion directly from Discord.
 - Enables OpenRouter web search automatically for `x-ai/grok-*` models unless you explicitly disable it.
 - Replies in-thread to the triggering Discord message.
+- Registers ephemeral slash commands for bot info, per-server persona management, and an owner-only data browser.
+- Uses Discord modals to create and edit personas, with the default or current system prompt prefilled.
 
 ## Environment
 
@@ -28,6 +30,8 @@ Required variables:
 
 Optional variables:
 
+- `VERSION` to override the bot version shown in `/greg info`; defaults to `dev`
+- `BOT_OWNER_DISCORD_ID` to override the owner-only command access; defaults to `138701123564339201`
 - `LOG_LEVEL` with `debug`, `info`, `warn`, or `error`
 - `OPENROUTER_BASE_URL` if you need to override the API base URL
 - `OPENROUTER_ENABLE_WEB_SEARCH` to force web search on or off
@@ -45,6 +49,7 @@ Optional variables:
 4. Run `go run ./cmd/greg`.
 
 Make sure the Discord bot has the `MESSAGE CONTENT INTENT` enabled in the Discord developer portal.
+Slash commands are registered globally on startup, so Discord may take a short time to refresh the command list after the bot first comes online.
 
 ## Docker
 
@@ -94,6 +99,7 @@ Required GitHub secret:
 - `OPENROUTER_MODEL` as a GitHub Variable or Secret
 - `OPENROUTER_EMBEDDING_MODEL` as a GitHub Variable or Secret
 - `GREG_SYSTEM_PROMPT` as a GitHub Variable or Secret
+- `VERSION` is injected automatically from `github.sha` during deploy
 
 Recommended repository setup:
 

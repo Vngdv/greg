@@ -61,6 +61,14 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	if cfg.SQLitePath != "./data/greg.db" {
 		t.Fatalf("expected default sqlite path %q, got %q", "./data/greg.db", cfg.SQLitePath)
 	}
+
+	if cfg.Version != "dev" {
+		t.Fatalf("expected default version %q, got %q", "dev", cfg.Version)
+	}
+
+	if cfg.OwnerDiscordID != "138701123564339201" {
+		t.Fatalf("expected default owner id %q, got %q", "138701123564339201", cfg.OwnerDiscordID)
+	}
 }
 
 func TestLoadEnablesWebSearchForGrokByDefault(t *testing.T) {

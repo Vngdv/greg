@@ -54,6 +54,46 @@ type IngestResult struct {
 	AlreadyExists bool
 }
 
+type Persona struct {
+	ID        int64
+	GuildID   string
+	Name      string
+	Prompt    string
+	IsActive  bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type GuildDataSummary struct {
+	GuildID            string
+	ActivePersonaName  string
+	PersonaCount       int
+	MemoryCount        int
+	DocumentCount      int
+	DocumentChunkCount int
+}
+
+type StoredMemory struct {
+	ID        int64
+	Content   string
+	Explicit  bool
+	CreatedBy string
+	MessageID string
+	CreatedAt time.Time
+}
+
+type StoredDocument struct {
+	ID            int64
+	Title         string
+	MimeType      string
+	SHA256        string
+	ChunkCount    int
+	CreatedBy     string
+	MessageID     string
+	AttachmentURL string
+	CreatedAt     time.Time
+}
+
 type retrievedItem struct {
 	Kind       string
 	Title      string
@@ -136,6 +176,334 @@ func (s *Service) RetrievePrompt(ctx context.Context, guildID, query string) (st
 	}
 
 	return formatRetrievedPrompt(items), nil
+}
+
+func (s *Service) ResolvePersonaPrompt(ctx context.Context, guildID, fallbackPrompt string) (string, *Persona, error) {
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return fallbackPrompt, nil, err
+	}
+
+	persona, err := s.activePersonaBySpace(ctx, spaceID, guildID)
+	if err != nil {
+		return fallbackPrompt, nil, err
+	}
+	if persona == nil || strings.TrimSpace(persona.Prompt) == "" {
+		return fallbackPrompt, nil, nil
+	}
+
+	return persona.Prompt, persona, nil
+}
+
+func (s *Service) ListPersonas(ctx context.Context, guildID string) ([]Persona, error) {
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return nil, err
+	}
+
+	activeID, err := s.activePersonaID(ctx, spaceID)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, name, prompt, created_at, updated_at
+		   FROM personas
+		  WHERE space_id = ?
+		  ORDER BY lower(name), id`,
+		spaceID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list personas: %w", err)
+	}
+	defer rows.Close()
+
+	var personas []Persona
+	for rows.Next() {
+		persona, err := scanPersona(rows, guildID, activeID)
+		if err != nil {
+			return nil, err
+		}
+		personas = append(personas, persona)
+	}
+
+	return personas, rows.Err()
+}
+
+func (s *Service) SavePersona(ctx context.Context, guildID, name, prompt string) (Persona, bool, error) {
+	name = strings.TrimSpace(name)
+	prompt = strings.TrimSpace(prompt)
+	if name == "" {
+		return Persona{}, false, errors.New("persona name is required")
+	}
+	if prompt == "" {
+		return Persona{}, false, errors.New("persona prompt is required")
+	}
+
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return Persona{}, false, err
+	}
+
+	normalized := normalizePersonaName(name)
+
+	existing, err := s.personaByNormalizedName(ctx, spaceID, guildID, normalized)
+	if err != nil {
+		return Persona{}, false, err
+	}
+
+	if existing != nil {
+		_, err := s.db.ExecContext(
+			ctx,
+			`UPDATE personas
+			    SET name = ?, prompt = ?, updated_at = CURRENT_TIMESTAMP
+			  WHERE id = ?`,
+			name,
+			prompt,
+			existing.ID,
+		)
+		if err != nil {
+			return Persona{}, false, fmt.Errorf("update persona: %w", err)
+		}
+		persona, err := s.personaByID(ctx, spaceID, guildID, existing.ID)
+		if err != nil {
+			return Persona{}, false, err
+		}
+		return *persona, false, nil
+	}
+
+	result, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO personas (space_id, name, normalized_name, prompt, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+		spaceID,
+		name,
+		normalized,
+		prompt,
+	)
+	if err != nil {
+		return Persona{}, false, fmt.Errorf("insert persona: %w", err)
+	}
+
+	personaID, err := result.LastInsertId()
+	if err != nil {
+		return Persona{}, false, fmt.Errorf("persona last insert id: %w", err)
+	}
+
+	persona, err := s.personaByID(ctx, spaceID, guildID, personaID)
+	if err != nil {
+		return Persona{}, false, err
+	}
+
+	return *persona, true, nil
+}
+
+func (s *Service) UpdatePersonaPrompt(ctx context.Context, guildID string, personaID int64, prompt string) (Persona, error) {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return Persona{}, errors.New("persona prompt is required")
+	}
+
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return Persona{}, err
+	}
+
+	_, err = s.db.ExecContext(
+		ctx,
+		`UPDATE personas
+		    SET prompt = ?, updated_at = CURRENT_TIMESTAMP
+		  WHERE space_id = ? AND id = ?`,
+		prompt,
+		spaceID,
+		personaID,
+	)
+	if err != nil {
+		return Persona{}, fmt.Errorf("update persona prompt: %w", err)
+	}
+
+	persona, err := s.personaByID(ctx, spaceID, guildID, personaID)
+	if err != nil {
+		return Persona{}, err
+	}
+	if persona == nil {
+		return Persona{}, sql.ErrNoRows
+	}
+	return *persona, nil
+}
+
+func (s *Service) SetActivePersona(ctx context.Context, guildID, name string) (Persona, error) {
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return Persona{}, err
+	}
+
+	persona, err := s.personaByNormalizedName(ctx, spaceID, guildID, normalizePersonaName(name))
+	if err != nil {
+		return Persona{}, err
+	}
+	if persona == nil {
+		return Persona{}, sql.ErrNoRows
+	}
+
+	if err := s.upsertGuildSettings(ctx, spaceID, persona.ID); err != nil {
+		return Persona{}, err
+	}
+
+	persona.IsActive = true
+	return *persona, nil
+}
+
+func (s *Service) ResetActivePersona(ctx context.Context, guildID string) error {
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return err
+	}
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO guild_settings (space_id, active_persona_id, updated_at)
+		 VALUES (?, NULL, CURRENT_TIMESTAMP)
+		 ON CONFLICT(space_id) DO UPDATE SET active_persona_id = NULL, updated_at = CURRENT_TIMESTAMP`,
+		spaceID,
+	); err != nil {
+		return fmt.Errorf("reset active persona: %w", err)
+	}
+
+	return nil
+}
+
+func (s *Service) GuildDataSummary(ctx context.Context, guildID string) (GuildDataSummary, error) {
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return GuildDataSummary{}, err
+	}
+
+	summary := GuildDataSummary{GuildID: guildID}
+	if err := s.db.QueryRowContext(
+		ctx,
+		`SELECT
+			COALESCE((SELECT p.name
+			            FROM guild_settings gs
+			            JOIN personas p ON p.id = gs.active_persona_id
+			           WHERE gs.space_id = ?), ''),
+			(SELECT COUNT(*) FROM personas WHERE space_id = ?),
+			(SELECT COUNT(*) FROM memories WHERE space_id = ?),
+			(SELECT COUNT(*) FROM documents WHERE space_id = ?),
+			(SELECT COUNT(*) FROM document_chunks WHERE space_id = ?)`,
+		spaceID,
+		spaceID,
+		spaceID,
+		spaceID,
+		spaceID,
+	).Scan(
+		&summary.ActivePersonaName,
+		&summary.PersonaCount,
+		&summary.MemoryCount,
+		&summary.DocumentCount,
+		&summary.DocumentChunkCount,
+	); err != nil {
+		return GuildDataSummary{}, fmt.Errorf("guild data summary: %w", err)
+	}
+
+	return summary, nil
+}
+
+func (s *Service) ListStoredMemories(ctx context.Context, guildID string, offset, limit int) ([]StoredMemory, int, error) {
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	total, err := s.countRows(ctx, `SELECT COUNT(*) FROM memories WHERE space_id = ?`, spaceID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, content, explicit, COALESCE(created_by_user_id, ''), COALESCE(source_message_id, ''), created_at
+		   FROM memories
+		  WHERE space_id = ?
+		  ORDER BY id DESC
+		  LIMIT ? OFFSET ?`,
+		spaceID,
+		limit,
+		offset,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list stored memories: %w", err)
+	}
+	defer rows.Close()
+
+	var memories []StoredMemory
+	for rows.Next() {
+		var memory StoredMemory
+		var explicit int
+		var createdAt string
+		if err := rows.Scan(&memory.ID, &memory.Content, &explicit, &memory.CreatedBy, &memory.MessageID, &createdAt); err != nil {
+			return nil, 0, fmt.Errorf("scan stored memory: %w", err)
+		}
+		memory.Explicit = explicit == 1
+		memory.CreatedAt = parseSQLiteTime(createdAt)
+		memories = append(memories, memory)
+	}
+
+	return memories, total, rows.Err()
+}
+
+func (s *Service) ListStoredDocuments(ctx context.Context, guildID string, offset, limit int) ([]StoredDocument, int, error) {
+	spaceID, err := s.ensureGuildSpace(ctx, guildID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	total, err := s.countRows(ctx, `SELECT COUNT(*) FROM documents WHERE space_id = ?`, spaceID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT d.id, d.title, d.mime_type, d.sha256, COUNT(c.id), COALESCE(d.created_by_user_id, ''), COALESCE(d.source_message_id, ''), COALESCE(d.source_attachment_url, ''), d.created_at
+		   FROM documents d
+		   LEFT JOIN document_chunks c ON c.document_id = d.id
+		  WHERE d.space_id = ?
+		  GROUP BY d.id, d.title, d.mime_type, d.sha256, d.created_by_user_id, d.source_message_id, d.source_attachment_url, d.created_at
+		  ORDER BY d.id DESC
+		  LIMIT ? OFFSET ?`,
+		spaceID,
+		limit,
+		offset,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list stored documents: %w", err)
+	}
+	defer rows.Close()
+
+	var documents []StoredDocument
+	for rows.Next() {
+		var document StoredDocument
+		var createdAt string
+		if err := rows.Scan(
+			&document.ID,
+			&document.Title,
+			&document.MimeType,
+			&document.SHA256,
+			&document.ChunkCount,
+			&document.CreatedBy,
+			&document.MessageID,
+			&document.AttachmentURL,
+			&createdAt,
+		); err != nil {
+			return nil, 0, fmt.Errorf("scan stored document: %w", err)
+		}
+		document.CreatedAt = parseSQLiteTime(createdAt)
+		documents = append(documents, document)
+	}
+
+	return documents, total, rows.Err()
 }
 
 func (s *Service) SaveExplicitMemory(ctx context.Context, guildID, userID, messageID, content string) error {
@@ -351,6 +719,21 @@ func (s *Service) migrate(ctx context.Context) error {
 			explicit INTEGER NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS personas (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			space_id INTEGER NOT NULL,
+			name TEXT NOT NULL,
+			normalized_name TEXT NOT NULL,
+			prompt TEXT NOT NULL,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			UNIQUE(space_id, normalized_name)
+		);`,
+		`CREATE TABLE IF NOT EXISTS guild_settings (
+			space_id INTEGER PRIMARY KEY,
+			active_persona_id INTEGER,
+			updated_at DATETIME NOT NULL
+		);`,
 	}
 
 	for _, statement := range statements {
@@ -384,6 +767,112 @@ func (s *Service) ensureGuildSpace(ctx context.Context, guildID string) (int64, 
 	}
 
 	return id, nil
+}
+
+func (s *Service) activePersonaBySpace(ctx context.Context, spaceID int64, guildID string) (*Persona, error) {
+	activeID, err := s.activePersonaID(ctx, spaceID)
+	if err != nil {
+		return nil, err
+	}
+	if activeID == 0 {
+		return nil, nil
+	}
+
+	return s.personaByID(ctx, spaceID, guildID, activeID)
+}
+
+func (s *Service) activePersonaID(ctx context.Context, spaceID int64) (int64, error) {
+	var activeID sql.NullInt64
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT active_persona_id
+		   FROM guild_settings
+		  WHERE space_id = ?`,
+		spaceID,
+	).Scan(&activeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("select active persona id: %w", err)
+	}
+	if !activeID.Valid {
+		return 0, nil
+	}
+	return activeID.Int64, nil
+}
+
+func (s *Service) personaByID(ctx context.Context, spaceID int64, guildID string, personaID int64) (*Persona, error) {
+	activeID, err := s.activePersonaID(ctx, spaceID)
+	if err != nil {
+		return nil, err
+	}
+
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, name, prompt, created_at, updated_at
+		   FROM personas
+		  WHERE space_id = ? AND id = ?`,
+		spaceID,
+		personaID,
+	)
+
+	persona, err := scanPersona(row, guildID, activeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &persona, nil
+}
+
+func (s *Service) personaByNormalizedName(ctx context.Context, spaceID int64, guildID, normalized string) (*Persona, error) {
+	activeID, err := s.activePersonaID(ctx, spaceID)
+	if err != nil {
+		return nil, err
+	}
+
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, name, prompt, created_at, updated_at
+		   FROM personas
+		  WHERE space_id = ? AND normalized_name = ?`,
+		spaceID,
+		normalized,
+	)
+
+	persona, err := scanPersona(row, guildID, activeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &persona, nil
+}
+
+func (s *Service) upsertGuildSettings(ctx context.Context, spaceID, activePersonaID int64) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO guild_settings (space_id, active_persona_id, updated_at)
+		 VALUES (?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(space_id) DO UPDATE SET active_persona_id = excluded.active_persona_id, updated_at = CURRENT_TIMESTAMP`,
+		spaceID,
+		activePersonaID,
+	)
+	if err != nil {
+		return fmt.Errorf("upsert guild settings: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) countRows(ctx context.Context, query string, args ...any) (int, error) {
+	var total int
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("count rows: %w", err)
+	}
+	return total, nil
 }
 
 func (s *Service) documentExists(ctx context.Context, spaceID int64, sha string) (bool, error) {
@@ -456,6 +945,10 @@ type memoryRow struct {
 	Text          string
 	EmbeddingJSON string
 	Explicit      bool
+}
+
+type scanner interface {
+	Scan(dest ...any) error
 }
 
 func (s *Service) queryDocumentChunks(ctx context.Context, spaceIDs []int64) ([]documentRow, error) {
@@ -803,4 +1296,35 @@ func buildInQuery(base string, ids []int64) (string, []any) {
 		args = append(args, id)
 	}
 	return fmt.Sprintf(base, strings.Join(placeholders, ",")), args
+}
+
+func scanPersona(row scanner, guildID string, activeID int64) (Persona, error) {
+	var persona Persona
+	var createdAt string
+	var updatedAt string
+	if err := row.Scan(&persona.ID, &persona.Name, &persona.Prompt, &createdAt, &updatedAt); err != nil {
+		return Persona{}, err
+	}
+	persona.GuildID = guildID
+	persona.IsActive = persona.ID == activeID
+	persona.CreatedAt = parseSQLiteTime(createdAt)
+	persona.UpdatedAt = parseSQLiteTime(updatedAt)
+	return persona, nil
+}
+
+func normalizePersonaName(name string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(name)), " "))
+}
+
+func parseSQLiteTime(raw string) time.Time {
+	for _, layout := range []string{
+		"2006-01-02 15:04:05",
+		time.RFC3339Nano,
+		time.RFC3339,
+	} {
+		if parsed, err := time.Parse(layout, raw); err == nil {
+			return parsed.UTC()
+		}
+	}
+	return time.Time{}
 }

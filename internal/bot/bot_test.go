@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -130,7 +131,7 @@ func TestBuildContextMessagesIncludesReplyAndMention(t *testing.T) {
 
 	msg.GuildID = "guild-1"
 
-	messages, err := b.buildContextMessages(session, msg, "")
+	messages, err := b.buildContextMessages(context.Background(), session, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -164,7 +165,7 @@ func TestBuildContextMessagesWithoutReplyUsesMentionOnly(t *testing.T) {
 		Author:  &discordgo.User{Username: "bob"},
 	}
 
-	messages, err := b.buildContextMessages(&discordgo.Session{}, msg, "")
+	messages, err := b.buildContextMessages(context.Background(), &discordgo.Session{}, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -214,7 +215,7 @@ func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 		ReferencedMessage: reply,
 	}
 
-	messages, err := b.buildContextMessages(session, msg, "")
+	messages, err := b.buildContextMessages(context.Background(), session, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -251,7 +252,7 @@ func TestBuildContextMessagesIncludesImageParts(t *testing.T) {
 		},
 	}
 
-	messages, err := b.buildContextMessages(&discordgo.Session{}, msg, "")
+	messages, err := b.buildContextMessages(context.Background(), &discordgo.Session{}, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -328,6 +329,75 @@ func TestSplitDiscordMessage(t *testing.T) {
 	}
 	if len(chunks[0]) > discordMessageLimit {
 		t.Fatalf("expected first chunk <= %d chars, got %d", discordMessageLimit, len(chunks[0]))
+	}
+}
+
+func TestCommandRoute(t *testing.T) {
+	t.Parallel()
+
+	path, leafOptions := commandRoute([]*discordgo.ApplicationCommandInteractionDataOption{
+		{
+			Name: "persona",
+			Type: discordgo.ApplicationCommandOptionSubCommandGroup,
+			Options: []*discordgo.ApplicationCommandInteractionDataOption{
+				{
+					Name: "switch",
+					Type: discordgo.ApplicationCommandOptionSubCommand,
+					Options: []*discordgo.ApplicationCommandInteractionDataOption{
+						{Name: "name", Type: discordgo.ApplicationCommandOptionString, Value: "Support"},
+					},
+				},
+			},
+		},
+	})
+
+	if got, want := strings.Join(path, "/"), "persona/switch"; got != want {
+		t.Fatalf("expected route %q, got %q", want, got)
+	}
+	if got := optionStringValue(leafOptions, "name"); got != "Support" {
+		t.Fatalf("expected option value %q, got %q", "Support", got)
+	}
+}
+
+func TestRequireAdminAllowsAdministratorAndOwner(t *testing.T) {
+	t.Parallel()
+
+	b := &Bot{ownerID: "owner-1"}
+
+	adminEvent := &discordgo.InteractionCreate{
+		Interaction: &discordgo.Interaction{
+			Member: &discordgo.Member{
+				User:        &discordgo.User{ID: "user-1"},
+				Permissions: discordgo.PermissionAdministrator,
+			},
+		},
+	}
+	if !b.requireAdmin(adminEvent) {
+		t.Fatal("expected administrator to pass admin check")
+	}
+
+	ownerEvent := &discordgo.InteractionCreate{
+		Interaction: &discordgo.Interaction{
+			Member: &discordgo.Member{
+				User:        &discordgo.User{ID: "owner-1"},
+				Permissions: 0,
+			},
+		},
+	}
+	if !b.requireAdmin(ownerEvent) {
+		t.Fatal("expected owner to pass admin check")
+	}
+
+	normalEvent := &discordgo.InteractionCreate{
+		Interaction: &discordgo.Interaction{
+			Member: &discordgo.Member{
+				User:        &discordgo.User{ID: "user-2"},
+				Permissions: 0,
+			},
+		},
+	}
+	if b.requireAdmin(normalEvent) {
+		t.Fatal("did not expect non-admin to pass admin check")
 	}
 }
 

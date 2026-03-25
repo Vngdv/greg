@@ -45,7 +45,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Build Docker image
-        run: docker build -t greg:${{ github.sha }} .
+        run: docker build --build-arg VERSION=${{ github.sha }} -t greg:${{ github.sha }} .
 
   deploy:
     name: Deploy to Fly.io
@@ -86,6 +86,7 @@ jobs:
             OPENROUTER_MODEL="$OPENROUTER_MODEL" \
             OPENROUTER_EMBEDDING_MODEL="$OPENROUTER_EMBEDDING_MODEL" \
             GREG_SYSTEM_PROMPT="$GREG_SYSTEM_PROMPT" \
+            VERSION="$GITHUB_SHA" \
             --app "$FLY_APP_NAME" \
             --stage
         env:

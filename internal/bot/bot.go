@@ -34,6 +34,15 @@ type memoryStore interface {
 	SaveExplicitMemory(ctx context.Context, guildID, userID, messageID, content string) error
 	MaybeStoreConversationMemory(ctx context.Context, guildID, userID, messageID, userText, botReply string) error
 	IngestPDF(ctx context.Context, guildID, userID, messageID, title, sourceURL string) (rag.IngestResult, error)
+	ResolvePersonaPrompt(ctx context.Context, guildID, fallbackPrompt string) (string, *rag.Persona, error)
+	ListPersonas(ctx context.Context, guildID string) ([]rag.Persona, error)
+	SavePersona(ctx context.Context, guildID, name, prompt string) (rag.Persona, bool, error)
+	UpdatePersonaPrompt(ctx context.Context, guildID string, personaID int64, prompt string) (rag.Persona, error)
+	SetActivePersona(ctx context.Context, guildID, name string) (rag.Persona, error)
+	ResetActivePersona(ctx context.Context, guildID string) error
+	GuildDataSummary(ctx context.Context, guildID string) (rag.GuildDataSummary, error)
+	ListStoredMemories(ctx context.Context, guildID string, offset, limit int) ([]rag.StoredMemory, int, error)
+	ListStoredDocuments(ctx context.Context, guildID string, offset, limit int) ([]rag.StoredDocument, int, error)
 }
 
 type commandInfo struct {
@@ -49,6 +58,10 @@ type Bot struct {
 	memory       memoryStore
 	logger       *slog.Logger
 	systemPrompt string
+	model        string
+	version      string
+	ownerID      string
+	startedAt    time.Time
 }
 
 func New(cfg config.Config, client completer, memory memoryStore, logger *slog.Logger) (*Bot, error) {
@@ -65,15 +78,27 @@ func New(cfg config.Config, client completer, memory memoryStore, logger *slog.L
 		memory:       memory,
 		logger:       logger,
 		systemPrompt: cfg.SystemPrompt,
+		model:        cfg.OpenRouterModel,
+		version:      cfg.Version,
+		ownerID:      cfg.OwnerDiscordID,
 	}
 
 	session.AddHandler(b.onMessageCreate)
+	session.AddHandler(b.onInteractionCreate)
 
 	return b, nil
 }
 
 func (b *Bot) Start() error {
-	return b.session.Open()
+	if err := b.session.Open(); err != nil {
+		return err
+	}
+	b.startedAt = time.Now().UTC()
+	if err := b.registerCommands(); err != nil {
+		_ = b.session.Close()
+		return err
+	}
+	return nil
 }
 
 func (b *Bot) Close(_ context.Context) error {
@@ -154,7 +179,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 		return
 	}
 
-	contextMessages, err := b.buildContextMessages(s, event.Message, retrievedPrompt)
+	contextMessages, err := b.buildContextMessages(ctx, s, event.Message, retrievedPrompt)
 	if err != nil {
 		b.logger.Error("build context", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
 		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
@@ -199,13 +224,22 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 	}
 }
 
-func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message, retrievedPrompt string) ([]openrouter.Message, error) {
+func (b *Bot) buildContextMessages(ctx context.Context, s *discordgo.Session, msg *discordgo.Message, retrievedPrompt string) ([]openrouter.Message, error) {
 	if msg == nil {
 		return nil, errors.New("message was nil")
 	}
 
+	systemPrompt := b.systemPrompt
+	if b.memory != nil {
+		resolvedPrompt, _, err := b.memory.ResolvePersonaPrompt(ctx, msg.GuildID, b.systemPrompt)
+		if err != nil {
+			return nil, fmt.Errorf("resolve persona prompt: %w", err)
+		}
+		systemPrompt = resolvedPrompt
+	}
+
 	messages := []openrouter.Message{
-		openrouter.TextMessage("system", b.systemPrompt),
+		openrouter.TextMessage("system", systemPrompt),
 	}
 
 	if strings.TrimSpace(retrievedPrompt) != "" {

@@ -1,6 +1,8 @@
-FROM golang:1.25 AS build
+FROM golang:1.26.1 AS build
 
 WORKDIR /src
+
+ARG VERSION=dev
 
 COPY go.mod go.sum ./
 RUN go mod download
@@ -14,6 +16,9 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+ARG VERSION=dev
+ENV VERSION=$VERSION
 
 COPY --from=build /out/greg /app/greg
 
