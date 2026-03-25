@@ -145,3 +145,33 @@ func TestChatParsesToolCallsWithNullContent(t *testing.T) {
 		t.Fatalf("expected parsed poll tool call, got %#v", result.ToolCalls)
 	}
 }
+
+func TestChatWithModelOverridesDefaultModel(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		if payload.Model != "x-ai/grok-4.1" {
+			t.Fatalf("expected override model %q, got %q", "x-ai/grok-4.1", payload.Model)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer server.Close()
+
+	client := NewTestClient(server.URL, "api-key", "default-model", 2*time.Second, slog.Default())
+
+	result, err := client.ChatWithModel(context.Background(), "x-ai/grok-4.1", []Message{{Role: "user", Content: "ping"}}, nil)
+	if err != nil {
+		t.Fatalf("ChatWithModel returned error: %v", err)
+	}
+	if result.Content != "ok" {
+		t.Fatalf("expected response %q, got %q", "ok", result.Content)
+	}
+}

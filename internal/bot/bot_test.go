@@ -1,7 +1,6 @@
 package bot
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -140,7 +139,7 @@ func TestBuildContextMessagesIncludesReplyAndMention(t *testing.T) {
 		ReferencedMessage: reply,
 	}
 
-	messages, err := b.buildContextMessages(context.Background(), session, msg, "")
+	messages, err := b.buildContextMessages(session, msg, b.systemPrompt, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -179,7 +178,7 @@ func TestBuildContextMessagesWithoutReplyUsesMentionOnly(t *testing.T) {
 		Author:  &discordgo.User{ID: "user-bob", Username: "bob"},
 	}
 
-	messages, err := b.buildContextMessages(context.Background(), &discordgo.Session{}, msg, "")
+	messages, err := b.buildContextMessages(&discordgo.Session{}, msg, b.systemPrompt, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -231,7 +230,7 @@ func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 		ReferencedMessage: reply,
 	}
 
-	messages, err := b.buildContextMessages(context.Background(), session, msg, "")
+	messages, err := b.buildContextMessages(session, msg, b.systemPrompt, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
@@ -268,7 +267,7 @@ func TestBuildContextMessagesIncludesImageParts(t *testing.T) {
 		},
 	}
 
-	messages, err := b.buildContextMessages(context.Background(), &discordgo.Session{}, msg, "")
+	messages, err := b.buildContextMessages(&discordgo.Session{}, msg, b.systemPrompt, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}

@@ -27,7 +27,9 @@ const (
 
 type completer interface {
 	Complete(ctx context.Context, messages []openrouter.Message) (string, error)
+	CompleteWithModel(ctx context.Context, model string, messages []openrouter.Message) (string, error)
 	Chat(ctx context.Context, messages []openrouter.Message, tools []openrouter.ToolDefinition) (openrouter.ChatResult, error)
+	ChatWithModel(ctx context.Context, model string, messages []openrouter.Message, tools []openrouter.ToolDefinition) (openrouter.ChatResult, error)
 }
 
 type pollSender interface {
@@ -41,8 +43,8 @@ type memoryStore interface {
 	IngestPDF(ctx context.Context, guildID, userID, messageID, title, sourceURL string) (rag.IngestResult, error)
 	ResolvePersonaPrompt(ctx context.Context, guildID, fallbackPrompt string) (string, *rag.Persona, error)
 	ListPersonas(ctx context.Context, guildID string) ([]rag.Persona, error)
-	SavePersona(ctx context.Context, guildID, name, prompt string) (rag.Persona, bool, error)
-	UpdatePersonaPrompt(ctx context.Context, guildID string, personaID int64, prompt string) (rag.Persona, error)
+	SavePersona(ctx context.Context, guildID, name, prompt, model string) (rag.Persona, bool, error)
+	UpdatePersonaPrompt(ctx context.Context, guildID string, personaID int64, prompt, model string) (rag.Persona, error)
 	SetActivePersona(ctx context.Context, guildID, name string) (rag.Persona, error)
 	ResetActivePersona(ctx context.Context, guildID string) error
 	GuildDataSummary(ctx context.Context, guildID string) (rag.GuildDataSummary, error)
@@ -186,7 +188,16 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 		return
 	}
 
-	contextMessages, err := b.buildContextMessages(ctx, s, event.Message, retrievedPrompt)
+	systemPrompt, effectiveModel, _, err := b.resolvePersonaConfig(ctx, event.GuildID)
+	if err != nil {
+		b.logger.Error("resolve persona config", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
+			b.logger.Error("reply with error", "channel_id", event.ChannelID, "message_id", event.ID, "error", sendErr)
+		}
+		return
+	}
+
+	contextMessages, err := b.buildContextMessages(s, event.Message, systemPrompt, retrievedPrompt)
 	if err != nil {
 		b.logger.Error("build context", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
 		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
@@ -195,7 +206,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 		return
 	}
 
-	response, err := b.completeConversationWithTools(ctx, event.Message, contextMessages)
+	response, err := b.completeConversationWithTools(ctx, effectiveModel, event.Message, contextMessages)
 	if err != nil {
 		b.logger.Error("complete message", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
 		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
@@ -231,18 +242,32 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 	}
 }
 
-func (b *Bot) buildContextMessages(ctx context.Context, s *discordgo.Session, msg *discordgo.Message, retrievedPrompt string) ([]openrouter.Message, error) {
-	if msg == nil {
-		return nil, errors.New("message was nil")
+func (b *Bot) resolvePersonaConfig(ctx context.Context, guildID string) (string, string, *rag.Persona, error) {
+	systemPrompt := b.systemPrompt
+	model := b.model
+
+	if b.memory == nil {
+		return systemPrompt, model, nil, nil
 	}
 
-	systemPrompt := b.systemPrompt
-	if b.memory != nil {
-		resolvedPrompt, _, err := b.memory.ResolvePersonaPrompt(ctx, msg.GuildID, b.systemPrompt)
-		if err != nil {
-			return nil, fmt.Errorf("resolve persona prompt: %w", err)
+	resolvedPrompt, persona, err := b.memory.ResolvePersonaPrompt(ctx, guildID, b.systemPrompt)
+	if err != nil {
+		return systemPrompt, model, nil, fmt.Errorf("resolve persona prompt: %w", err)
+	}
+	systemPrompt = resolvedPrompt
+
+	if persona != nil {
+		if strings.TrimSpace(persona.Model) != "" {
+			model = persona.Model
 		}
-		systemPrompt = resolvedPrompt
+	}
+
+	return systemPrompt, model, persona, nil
+}
+
+func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message, systemPrompt, retrievedPrompt string) ([]openrouter.Message, error) {
+	if msg == nil {
+		return nil, errors.New("message was nil")
 	}
 
 	messages := []openrouter.Message{

@@ -15,14 +15,24 @@ type fakeToolClient struct {
 	err     error
 	calls   int
 	tools   [][]openrouter.ToolDefinition
+	models  []string
 }
 
 func (f *fakeToolClient) Complete(_ context.Context, _ []openrouter.Message) (string, error) {
 	return "", nil
 }
 
+func (f *fakeToolClient) CompleteWithModel(_ context.Context, _ string, _ []openrouter.Message) (string, error) {
+	return "", nil
+}
+
 func (f *fakeToolClient) Chat(_ context.Context, _ []openrouter.Message, tools []openrouter.ToolDefinition) (openrouter.ChatResult, error) {
+	return f.ChatWithModel(context.Background(), "", nil, tools)
+}
+
+func (f *fakeToolClient) ChatWithModel(_ context.Context, model string, _ []openrouter.Message, tools []openrouter.ToolDefinition) (openrouter.ChatResult, error) {
 	f.tools = append(f.tools, tools)
+	f.models = append(f.models, model)
 	if f.err != nil {
 		return openrouter.ChatResult{}, f.err
 	}
@@ -98,14 +108,19 @@ func TestCompleteConversationWithToolsCreatesPollAndReturnsFinalText(t *testing.
 		logger:     slog.Default(),
 	}
 
-	response, err := b.completeConversationWithTools(context.Background(), &discordgo.Message{
-		ID:        "msg-1",
-		ChannelID: "channel-1",
-		GuildID:   "guild-1",
-	}, []openrouter.Message{
-		openrouter.TextMessage("system", "You are greg."),
-		openrouter.TextMessage("user", "make a poll"),
-	})
+	response, err := b.completeConversationWithTools(
+		context.Background(),
+		"x-ai/grok-4.1",
+		&discordgo.Message{
+			ID:        "msg-1",
+			ChannelID: "channel-1",
+			GuildID:   "guild-1",
+		},
+		[]openrouter.Message{
+			openrouter.TextMessage("system", "You are greg."),
+			openrouter.TextMessage("user", "make a poll"),
+		},
+	)
 	if err != nil {
 		t.Fatalf("completeConversationWithTools returned error: %v", err)
 	}
@@ -133,5 +148,8 @@ func TestCompleteConversationWithToolsCreatesPollAndReturnsFinalText(t *testing.
 	}
 	if len(client.tools) == 0 || len(client.tools[0]) != 1 || client.tools[0][0].Function.Name != createPollToolName {
 		t.Fatalf("expected poll tool to be exposed to the model, got %#v", client.tools)
+	}
+	if len(client.models) == 0 || client.models[0] != "x-ai/grok-4.1" {
+		t.Fatalf("expected model override to be forwarded, got %#v", client.models)
 	}
 }

@@ -59,6 +59,7 @@ type Persona struct {
 	GuildID   string
 	Name      string
 	Prompt    string
+	Model     string
 	IsActive  bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -208,7 +209,7 @@ func (s *Service) ListPersonas(ctx context.Context, guildID string) ([]Persona, 
 
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, name, prompt, created_at, updated_at
+		`SELECT id, name, prompt, model, created_at, updated_at
 		   FROM personas
 		  WHERE space_id = ?
 		  ORDER BY lower(name), id`,
@@ -231,9 +232,10 @@ func (s *Service) ListPersonas(ctx context.Context, guildID string) ([]Persona, 
 	return personas, rows.Err()
 }
 
-func (s *Service) SavePersona(ctx context.Context, guildID, name, prompt string) (Persona, bool, error) {
+func (s *Service) SavePersona(ctx context.Context, guildID, name, prompt, model string) (Persona, bool, error) {
 	name = strings.TrimSpace(name)
 	prompt = strings.TrimSpace(prompt)
+	model = strings.TrimSpace(model)
 	if name == "" {
 		return Persona{}, false, errors.New("persona name is required")
 	}
@@ -257,10 +259,11 @@ func (s *Service) SavePersona(ctx context.Context, guildID, name, prompt string)
 		_, err := s.db.ExecContext(
 			ctx,
 			`UPDATE personas
-			    SET name = ?, prompt = ?, updated_at = CURRENT_TIMESTAMP
+			    SET name = ?, prompt = ?, model = ?, updated_at = CURRENT_TIMESTAMP
 			  WHERE id = ?`,
 			name,
 			prompt,
+			model,
 			existing.ID,
 		)
 		if err != nil {
@@ -275,12 +278,13 @@ func (s *Service) SavePersona(ctx context.Context, guildID, name, prompt string)
 
 	result, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO personas (space_id, name, normalized_name, prompt, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+		`INSERT INTO personas (space_id, name, normalized_name, prompt, model, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
 		spaceID,
 		name,
 		normalized,
 		prompt,
+		model,
 	)
 	if err != nil {
 		return Persona{}, false, fmt.Errorf("insert persona: %w", err)
@@ -299,8 +303,9 @@ func (s *Service) SavePersona(ctx context.Context, guildID, name, prompt string)
 	return *persona, true, nil
 }
 
-func (s *Service) UpdatePersonaPrompt(ctx context.Context, guildID string, personaID int64, prompt string) (Persona, error) {
+func (s *Service) UpdatePersonaPrompt(ctx context.Context, guildID string, personaID int64, prompt, model string) (Persona, error) {
 	prompt = strings.TrimSpace(prompt)
+	model = strings.TrimSpace(model)
 	if prompt == "" {
 		return Persona{}, errors.New("persona prompt is required")
 	}
@@ -313,9 +318,10 @@ func (s *Service) UpdatePersonaPrompt(ctx context.Context, guildID string, perso
 	_, err = s.db.ExecContext(
 		ctx,
 		`UPDATE personas
-		    SET prompt = ?, updated_at = CURRENT_TIMESTAMP
+		    SET prompt = ?, model = ?, updated_at = CURRENT_TIMESTAMP
 		  WHERE space_id = ? AND id = ?`,
 		prompt,
+		model,
 		spaceID,
 		personaID,
 	)
@@ -725,6 +731,7 @@ func (s *Service) migrate(ctx context.Context) error {
 			name TEXT NOT NULL,
 			normalized_name TEXT NOT NULL,
 			prompt TEXT NOT NULL,
+			model TEXT NOT NULL DEFAULT '',
 			created_at DATETIME NOT NULL,
 			updated_at DATETIME NOT NULL,
 			UNIQUE(space_id, normalized_name)
@@ -740,6 +747,10 @@ func (s *Service) migrate(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("run sqlite migration: %w", err)
 		}
+	}
+
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE personas ADD COLUMN model TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+		return fmt.Errorf("add personas.model migration: %w", err)
 	}
 
 	return nil
@@ -810,7 +821,7 @@ func (s *Service) personaByID(ctx context.Context, spaceID int64, guildID string
 
 	row := s.db.QueryRowContext(
 		ctx,
-		`SELECT id, name, prompt, created_at, updated_at
+		`SELECT id, name, prompt, model, created_at, updated_at
 		   FROM personas
 		  WHERE space_id = ? AND id = ?`,
 		spaceID,
@@ -835,7 +846,7 @@ func (s *Service) personaByNormalizedName(ctx context.Context, spaceID int64, gu
 
 	row := s.db.QueryRowContext(
 		ctx,
-		`SELECT id, name, prompt, created_at, updated_at
+		`SELECT id, name, prompt, model, created_at, updated_at
 		   FROM personas
 		  WHERE space_id = ? AND normalized_name = ?`,
 		spaceID,
@@ -1302,7 +1313,7 @@ func scanPersona(row scanner, guildID string, activeID int64) (Persona, error) {
 	var persona Persona
 	var createdAt string
 	var updatedAt string
-	if err := row.Scan(&persona.ID, &persona.Name, &persona.Prompt, &createdAt, &updatedAt); err != nil {
+	if err := row.Scan(&persona.ID, &persona.Name, &persona.Prompt, &persona.Model, &createdAt, &updatedAt); err != nil {
 		return Persona{}, err
 	}
 	persona.GuildID = guildID

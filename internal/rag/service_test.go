@@ -109,20 +109,26 @@ func TestPersonaLifecycle(t *testing.T) {
 
 	ctx := context.Background()
 
-	persona, created, err := service.SavePersona(ctx, "guild-1", "Support", "You are a support-focused greg.")
+	persona, created, err := service.SavePersona(ctx, "guild-1", "Support", "You are a support-focused greg.", "x-ai/grok-4.1")
 	if err != nil {
 		t.Fatalf("SavePersona returned error: %v", err)
 	}
 	if !created {
 		t.Fatal("expected persona to be created")
 	}
+	if persona.Model != "x-ai/grok-4.1" {
+		t.Fatalf("expected persona model override, got %q", persona.Model)
+	}
 
-	persona, err = service.UpdatePersonaPrompt(ctx, "guild-1", persona.ID, "You are an updated support-focused greg.")
+	persona, err = service.UpdatePersonaPrompt(ctx, "guild-1", persona.ID, "You are an updated support-focused greg.", "openai/gpt-5.4")
 	if err != nil {
 		t.Fatalf("UpdatePersonaPrompt returned error: %v", err)
 	}
 	if !strings.Contains(persona.Prompt, "updated") {
 		t.Fatalf("expected updated prompt, got %q", persona.Prompt)
+	}
+	if persona.Model != "openai/gpt-5.4" {
+		t.Fatalf("expected updated persona model, got %q", persona.Model)
 	}
 
 	persona, err = service.SetActivePersona(ctx, "guild-1", "support")
@@ -142,6 +148,9 @@ func TestPersonaLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "updated support-focused") {
 		t.Fatalf("expected active persona prompt, got %q", prompt)
+	}
+	if activePersona.Model != "openai/gpt-5.4" {
+		t.Fatalf("expected active persona model override, got %q", activePersona.Model)
 	}
 
 	if err := service.ResetActivePersona(ctx, "guild-1"); err != nil {

@@ -19,6 +19,7 @@ const (
 	personaNameOption        = "name"
 	personaModalPromptField  = "prompt"
 	personaModalNameField    = "name"
+	personaModalModelField   = "model"
 	ownerGuildSelectLimit    = 25
 	ownerDataPageSize        = 5
 	ownerSectionOverview     = "overview"
@@ -235,16 +236,17 @@ func (b *Bot) handleModalSubmit(_ *discordgo.Session, event *discordgo.Interacti
 		guildID := parts[1]
 		name := modalTextValue(data, personaModalNameField)
 		prompt := modalTextValue(data, personaModalPromptField)
-		persona, created, err := b.memory.SavePersona(ctx, guildID, name, prompt)
+		model := modalTextValue(data, personaModalModelField)
+		persona, created, err := b.memory.SavePersona(ctx, guildID, name, prompt, model)
 		if err != nil {
 			b.logger.Error("save persona", "guild_id", guildID, "error", err)
 			_ = b.replyEphemeral(event, "I couldn't save that persona.")
 			return
 		}
 
-		message := fmt.Sprintf("Created persona `%s`.", persona.Name)
+		message := fmt.Sprintf("Created persona `%s` using model `%s`.", persona.Name, personaModelLabel(persona.Model, b.model))
 		if !created {
-			message = fmt.Sprintf("Updated persona `%s`.", persona.Name)
+			message = fmt.Sprintf("Updated persona `%s` using model `%s`.", persona.Name, personaModelLabel(persona.Model, b.model))
 		}
 		_ = b.replyEphemeral(event, message)
 	case customIDPersonaEdit:
@@ -259,13 +261,13 @@ func (b *Bot) handleModalSubmit(_ *discordgo.Session, event *discordgo.Interacti
 			return
 		}
 
-		persona, err := b.memory.UpdatePersonaPrompt(ctx, guildID, personaID, modalTextValue(data, personaModalPromptField))
+		persona, err := b.memory.UpdatePersonaPrompt(ctx, guildID, personaID, modalTextValue(data, personaModalPromptField), modalTextValue(data, personaModalModelField))
 		if err != nil {
 			b.logger.Error("update persona prompt", "guild_id", guildID, "persona_id", personaID, "error", err)
 			_ = b.replyEphemeral(event, "I couldn't update that persona.")
 			return
 		}
-		_ = b.replyEphemeral(event, fmt.Sprintf("Updated persona `%s`.", persona.Name))
+		_ = b.replyEphemeral(event, fmt.Sprintf("Updated persona `%s` using model `%s`.", persona.Name, personaModelLabel(persona.Model, b.model)))
 	}
 }
 
@@ -342,9 +344,9 @@ func (b *Bot) handleMessageComponent(s *discordgo.Session, event *discordgo.Inte
 }
 
 func (b *Bot) respondInfo(ctx context.Context, _ *discordgo.Session, event *discordgo.InteractionCreate) {
-	prompt, persona, err := b.memory.ResolvePersonaPrompt(ctx, event.GuildID, b.systemPrompt)
+	prompt, model, persona, err := b.resolvePersonaConfig(ctx, event.GuildID)
 	if err != nil {
-		b.logger.Error("resolve persona prompt for info", "guild_id", event.GuildID, "error", err)
+		b.logger.Error("resolve persona config for info", "guild_id", event.GuildID, "error", err)
 		_ = b.replyEphemeral(event, "I couldn't load the current persona info.")
 		return
 	}
@@ -357,7 +359,7 @@ func (b *Bot) respondInfo(ctx context.Context, _ *discordgo.Session, event *disc
 	content := strings.Join([]string{
 		fmt.Sprintf("Version: `%s`", b.version),
 		fmt.Sprintf("Uptime: `%s`", humanizeDuration(time.Since(b.startedAt))),
-		fmt.Sprintf("Model: `%s`", b.model),
+		fmt.Sprintf("Model: `%s`", model),
 		fmt.Sprintf("Active persona: `%s`", personaName),
 		fmt.Sprintf("Prompt preview: %s", inlinePreview(prompt, 140)),
 	}, "\n")
@@ -384,7 +386,7 @@ func (b *Bot) respondPersonaList(ctx context.Context, event *discordgo.Interacti
 		if persona.IsActive {
 			prefix = "*"
 		}
-		lines = append(lines, fmt.Sprintf("%s `%s` - %s", prefix, persona.Name, inlinePreview(persona.Prompt, 90)))
+		lines = append(lines, fmt.Sprintf("%s `%s` model=`%s` - %s", prefix, persona.Name, personaModelLabel(persona.Model, b.model), inlinePreview(persona.Prompt, 90)))
 	}
 	_ = b.replyEphemeral(event, strings.Join(lines, "\n"))
 }
@@ -427,6 +429,18 @@ func (b *Bot) openPersonaCreateModal(event *discordgo.InteractionCreate) {
 						},
 					},
 				},
+				discordgo.ActionsRow{
+					Components: []discordgo.MessageComponent{
+						discordgo.TextInput{
+							CustomID:    personaModalModelField,
+							Label:       "Base model override",
+							Style:       discordgo.TextInputShort,
+							Required:    false,
+							MaxLength:   120,
+							Placeholder: "Leave blank to use " + truncate(b.model, 60),
+						},
+					},
+				},
 			},
 		},
 	})
@@ -449,7 +463,7 @@ func (b *Bot) openPersonaEditModal(ctx context.Context, event *discordgo.Interac
 		Type: discordgo.InteractionResponseModal,
 		Data: &discordgo.InteractionResponseData{
 			CustomID: strings.Join([]string{customIDPersonaEdit, event.GuildID, userID, strconv.FormatInt(persona.ID, 10)}, "|"),
-			Title:    "Edit Persona Prompt",
+			Title:    "Edit Persona",
 			Components: []discordgo.MessageComponent{
 				discordgo.ActionsRow{
 					Components: []discordgo.MessageComponent{
@@ -461,6 +475,19 @@ func (b *Bot) openPersonaEditModal(ctx context.Context, event *discordgo.Interac
 							MaxLength:   4000,
 							Value:       persona.Prompt,
 							Placeholder: "Describe how greg should behave in this server persona.",
+						},
+					},
+				},
+				discordgo.ActionsRow{
+					Components: []discordgo.MessageComponent{
+						discordgo.TextInput{
+							CustomID:    personaModalModelField,
+							Label:       "Base model override",
+							Style:       discordgo.TextInputShort,
+							Required:    false,
+							MaxLength:   120,
+							Value:       persona.Model,
+							Placeholder: "Leave blank to use " + truncate(b.model, 60),
 						},
 					},
 				},
@@ -480,7 +507,7 @@ func (b *Bot) switchPersona(ctx context.Context, event *discordgo.InteractionCre
 		_ = b.replyEphemeral(event, "I couldn't switch personas.")
 		return
 	}
-	_ = b.replyEphemeral(event, fmt.Sprintf("Switched this server to persona `%s`.", persona.Name))
+	_ = b.replyEphemeral(event, fmt.Sprintf("Switched this server to persona `%s` using model `%s`.", persona.Name, personaModelLabel(persona.Model, b.model)))
 }
 
 func (b *Bot) resetPersona(ctx context.Context, event *discordgo.InteractionCreate) {
@@ -640,7 +667,7 @@ func (b *Bot) renderOwnerBrowserContent(ctx context.Context, state ownerBrowserS
 			if persona.IsActive {
 				prefix = "*"
 			}
-			lines = append(lines, fmt.Sprintf("%s `%s` - %s", prefix, persona.Name, inlinePreview(persona.Prompt, 90)))
+			lines = append(lines, fmt.Sprintf("%s `%s` model=`%s` - %s", prefix, persona.Name, personaModelLabel(persona.Model, b.model), inlinePreview(persona.Prompt, 90)))
 		}
 	case ownerSectionMemories:
 		lines = append(lines, "")
@@ -959,6 +986,14 @@ func emptyFallback(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+func personaModelLabel(override, fallback string) string {
+	override = strings.TrimSpace(override)
+	if override != "" {
+		return override
+	}
+	return strings.TrimSpace(fallback)
 }
 
 func maxPage(total, pageSize int) int {

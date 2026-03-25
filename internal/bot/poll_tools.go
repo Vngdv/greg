@@ -40,7 +40,7 @@ type pollToolResult struct {
 	DurationHours    int    `json:"duration_hours,omitempty"`
 }
 
-func (b *Bot) completeConversationWithTools(ctx context.Context, msg *discordgo.Message, messages []openrouter.Message) (string, error) {
+func (b *Bot) completeConversationWithTools(ctx context.Context, model string, msg *discordgo.Message, messages []openrouter.Message) (string, error) {
 	if b.client == nil {
 		return "", errors.New("model client was nil")
 	}
@@ -53,7 +53,7 @@ func (b *Bot) completeConversationWithTools(ctx context.Context, msg *discordgo.
 	tools := pollToolDefinitions()
 
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
-		result, err := b.client.Chat(ctx, conversation, tools)
+		result, err := b.client.ChatWithModel(ctx, model, conversation, tools)
 		if err != nil {
 			return "", err
 		}

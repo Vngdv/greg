@@ -127,7 +127,11 @@ func NewClient(cfg config.Config, logger *slog.Logger) *Client {
 }
 
 func (c *Client) Complete(ctx context.Context, messages []Message) (string, error) {
-	result, err := c.Chat(ctx, messages, nil)
+	return c.CompleteWithModel(ctx, "", messages)
+}
+
+func (c *Client) CompleteWithModel(ctx context.Context, model string, messages []Message) (string, error) {
+	result, err := c.ChatWithModel(ctx, model, messages, nil)
 	if err != nil {
 		return "", err
 	}
@@ -141,8 +145,12 @@ func (c *Client) Complete(ctx context.Context, messages []Message) (string, erro
 }
 
 func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefinition) (ChatResult, error) {
+	return c.ChatWithModel(ctx, "", messages, tools)
+}
+
+func (c *Client) ChatWithModel(ctx context.Context, model string, messages []Message, tools []ToolDefinition) (ChatResult, error) {
 	payload := chatCompletionRequest{
-		Model:    c.model,
+		Model:    c.chatModel(model),
 		Messages: messages,
 		Plugins:  c.plugins(),
 		Tools:    tools,
@@ -375,4 +383,12 @@ func (c *Client) plugins() []pluginConfig {
 	}
 
 	return []pluginConfig{plugin}
+}
+
+func (c *Client) chatModel(override string) string {
+	override = strings.TrimSpace(override)
+	if override != "" {
+		return override
+	}
+	return c.model
 }
