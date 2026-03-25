@@ -128,7 +128,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 	if command.remember {
 		rememberText := command.rememberText
 		if rememberText == "" && event.Message.ReferencedMessage != nil {
-			rememberText = renderMessageContext(event.Message.ReferencedMessage)
+			rememberText = renderMessageContext(s, event.Message.ReferencedMessage)
 		}
 		if rememberText == "" {
 			if err := b.replyPlain(s, event.Message, "Tell me what to remember after `remember`, or reply to a message and say `remember`."); err != nil {
@@ -246,15 +246,17 @@ func (b *Bot) buildContextMessages(ctx context.Context, s *discordgo.Session, ms
 		messages = append(messages, openrouter.TextMessage("system", retrievedPrompt))
 	}
 
+	messages = append(messages, openrouter.TextMessage("system", "When directly addressing a Discord user, prefer the provided author mention token exactly as written instead of guessing from the username or nickname."))
+
 	if guildEmojiMessage, ok := buildGuildEmojiContextMessage(s, msg.GuildID); ok {
 		messages = append(messages, guildEmojiMessage)
 	}
 
 	for _, referenced := range resolveReplyChain(s, msg) {
-		messages = append(messages, openrouter.PartsMessage("user", formatReferencedMessageParts(referenced)))
+		messages = append(messages, openrouter.PartsMessage("user", formatReferencedMessageParts(s, referenced)))
 	}
 
-	messages = append(messages, openrouter.PartsMessage("user", formatMentionMessageParts(msg)))
+	messages = append(messages, openrouter.PartsMessage("user", formatMentionMessageParts(s, msg)))
 
 	return messages, nil
 }
@@ -625,12 +627,12 @@ func resolveBotRoleIDs(s *discordgo.Session, guildID, botUserID string) []string
 	return botRoleIDs
 }
 
-func formatReferencedMessageParts(msg *discordgo.Message) []openrouter.ContentPart {
-	return buildMessageParts("Earlier reply chain message:\n"+renderMessageContext(msg), collectImageURLs(msg))
+func formatReferencedMessageParts(s *discordgo.Session, msg *discordgo.Message) []openrouter.ContentPart {
+	return buildMessageParts("Earlier reply chain message:\n"+renderMessageContext(s, msg), collectImageURLs(msg))
 }
 
-func formatMentionMessageParts(msg *discordgo.Message) []openrouter.ContentPart {
-	return buildMessageParts("Mention message:\n"+renderMessageContext(msg), collectImageURLs(msg))
+func formatMentionMessageParts(s *discordgo.Session, msg *discordgo.Message) []openrouter.ContentPart {
+	return buildMessageParts("Mention message:\n"+renderMessageContext(s, msg), collectImageURLs(msg))
 }
 
 func buildMessageParts(text string, imageURLs []string) []openrouter.ContentPart {
@@ -641,14 +643,9 @@ func buildMessageParts(text string, imageURLs []string) []openrouter.ContentPart
 	return parts
 }
 
-func renderMessageContext(msg *discordgo.Message) string {
+func renderMessageContext(s *discordgo.Session, msg *discordgo.Message) string {
 	if msg == nil {
 		return "(missing message)"
-	}
-
-	author := "unknown"
-	if msg.Author != nil && msg.Author.Username != "" {
-		author = msg.Author.Username
 	}
 
 	content := strings.TrimSpace(msg.Content)
@@ -656,12 +653,105 @@ func renderMessageContext(msg *discordgo.Message) string {
 		content = "(no text content)"
 	}
 
+	identity := resolveAuthorIdentity(s, msg)
+	context := fmt.Sprintf(
+		"Author display name: %s\nAuthor username: %s\nAuthor mention: %s\nAuthor ID: %s\nContent: %s",
+		identity.displayName,
+		identity.username,
+		identity.mention,
+		identity.userID,
+		content,
+	)
+
 	imageCount := len(collectImageURLs(msg))
 	if imageCount > 0 {
-		return fmt.Sprintf("Author: %s\nContent: %s\nImages: %d attached below", author, content, imageCount)
+		return fmt.Sprintf("%s\nImages: %d attached below", context, imageCount)
 	}
 
-	return fmt.Sprintf("Author: %s\nContent: %s", author, content)
+	return context
+}
+
+type authorIdentity struct {
+	displayName string
+	username    string
+	mention     string
+	userID      string
+}
+
+func resolveAuthorIdentity(s *discordgo.Session, msg *discordgo.Message) authorIdentity {
+	identity := authorIdentity{
+		displayName: "unknown",
+		username:    "unknown",
+		mention:     "(unknown mention)",
+		userID:      "unknown",
+	}
+
+	if msg == nil || msg.Author == nil {
+		return identity
+	}
+
+	identity.userID = msg.Author.ID
+	if identity.userID != "" {
+		identity.mention = renderUserMention(identity.userID)
+	}
+
+	if username := strings.TrimSpace(msg.Author.Username); username != "" {
+		identity.username = username
+		identity.displayName = username
+	}
+	if globalName := strings.TrimSpace(msg.Author.GlobalName); globalName != "" {
+		identity.displayName = globalName
+	}
+
+	if member := messageAuthorMember(s, msg); member != nil {
+		if displayName := strings.TrimSpace(memberDisplayName(member)); displayName != "" {
+			identity.displayName = displayName
+		}
+		if member.User != nil && strings.TrimSpace(member.User.Username) != "" {
+			identity.username = member.User.Username
+		}
+	}
+
+	return identity
+}
+
+func messageAuthorMember(s *discordgo.Session, msg *discordgo.Message) *discordgo.Member {
+	if msg == nil || msg.Author == nil {
+		return nil
+	}
+
+	if msg.Member != nil {
+		member := *msg.Member
+		if member.User == nil {
+			member.User = msg.Author
+		}
+		return &member
+	}
+
+	return resolveGuildMember(s, msg.GuildID, msg.Author.ID)
+}
+
+func memberDisplayName(member *discordgo.Member) string {
+	if member == nil {
+		return ""
+	}
+	if nick := strings.TrimSpace(member.Nick); nick != "" {
+		return nick
+	}
+	if member.User == nil {
+		return ""
+	}
+	if globalName := strings.TrimSpace(member.User.GlobalName); globalName != "" {
+		return globalName
+	}
+	return strings.TrimSpace(member.User.Username)
+}
+
+func renderUserMention(userID string) string {
+	if strings.TrimSpace(userID) == "" {
+		return "(unknown mention)"
+	}
+	return "<@" + userID + ">"
 }
 
 func collectImageURLs(msg *discordgo.Message) []string {

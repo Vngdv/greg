@@ -107,8 +107,17 @@ func TestShouldHandleMessage(t *testing.T) {
 func TestBuildContextMessagesIncludesReplyAndMention(t *testing.T) {
 	t.Parallel()
 
-	session := newSessionWithGuildEmojis("guild-1", []*discordgo.Emoji{
+	session := newSessionWithGuildState("guild-1", []*discordgo.Emoji{
 		{Name: "party", ID: "123"},
+	}, nil, []*discordgo.Member{
+		{
+			User: &discordgo.User{ID: "user-alice", Username: "alice"},
+			Nick: "Alice Nick",
+		},
+		{
+			User: &discordgo.User{ID: "user-bob", Username: "bob"},
+			Nick: "Bobby",
+		},
 	})
 
 	b := &Bot{
@@ -116,39 +125,43 @@ func TestBuildContextMessagesIncludesReplyAndMention(t *testing.T) {
 	}
 
 	reply := &discordgo.Message{
+		GuildID: "guild-1",
 		Content: "This is the replied-to message.",
-		Author:  &discordgo.User{Username: "alice"},
+		Author:  &discordgo.User{ID: "user-alice", Username: "alice"},
 	}
 
 	msg := &discordgo.Message{
+		GuildID: "guild-1",
 		Content: "Hey @greg can you help?",
-		Author:  &discordgo.User{Username: "bob"},
+		Author:  &discordgo.User{ID: "user-bob", Username: "bob"},
 		MessageReference: &discordgo.MessageReference{
 			MessageID: "reply-1",
 		},
 		ReferencedMessage: reply,
 	}
 
-	msg.GuildID = "guild-1"
-
 	messages, err := b.buildContextMessages(context.Background(), session, msg, "")
 	if err != nil {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
 
-	if len(messages) != 4 {
-		t.Fatalf("expected 4 messages, got %d", len(messages))
+	if len(messages) != 5 {
+		t.Fatalf("expected 5 messages, got %d", len(messages))
 	}
 
-	if got := messageTextContent(t, messages[1]); !strings.Contains(got, "party => <:party:123>") {
+	if got := messageTextContent(t, messages[1]); !strings.Contains(got, "prefer the provided author mention token") {
+		t.Fatalf("expected mention guidance, got %q", got)
+	}
+
+	if got := messageTextContent(t, messages[2]); !strings.Contains(got, "party => <:party:123>") {
 		t.Fatalf("expected emoji context, got %q", got)
 	}
 
-	if got, want := messageTextContent(t, messages[2]), "Earlier reply chain message:\nAuthor: alice\nContent: This is the replied-to message."; got != want {
+	if got, want := messageTextContent(t, messages[3]), "Earlier reply chain message:\nAuthor display name: Alice Nick\nAuthor username: alice\nAuthor mention: <@user-alice>\nAuthor ID: user-alice\nContent: This is the replied-to message."; got != want {
 		t.Fatalf("expected replied context %q, got %q", want, got)
 	}
 
-	if got, want := messageTextContent(t, messages[3]), "Mention message:\nAuthor: bob\nContent: Hey @greg can you help?"; got != want {
+	if got, want := messageTextContent(t, messages[4]), "Mention message:\nAuthor display name: Bobby\nAuthor username: bob\nAuthor mention: <@user-bob>\nAuthor ID: user-bob\nContent: Hey @greg can you help?"; got != want {
 		t.Fatalf("expected mention context %q, got %q", want, got)
 	}
 }
@@ -161,8 +174,9 @@ func TestBuildContextMessagesWithoutReplyUsesMentionOnly(t *testing.T) {
 	}
 
 	msg := &discordgo.Message{
+		GuildID: "guild-1",
 		Content: "Hi @greg",
-		Author:  &discordgo.User{Username: "bob"},
+		Author:  &discordgo.User{ID: "user-bob", Username: "bob"},
 	}
 
 	messages, err := b.buildContextMessages(context.Background(), &discordgo.Session{}, msg, "")
@@ -170,11 +184,11 @@ func TestBuildContextMessagesWithoutReplyUsesMentionOnly(t *testing.T) {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
 
-	if len(messages) != 2 {
-		t.Fatalf("expected 2 messages, got %d", len(messages))
+	if len(messages) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(messages))
 	}
 
-	if got, want := messageTextContent(t, messages[1]), "Mention message:\nAuthor: bob\nContent: Hi @greg"; got != want {
+	if got, want := messageTextContent(t, messages[2]), "Mention message:\nAuthor display name: bob\nAuthor username: bob\nAuthor mention: <@user-bob>\nAuthor ID: user-bob\nContent: Hi @greg"; got != want {
 		t.Fatalf("expected mention context %q, got %q", want, got)
 	}
 }
@@ -190,14 +204,16 @@ func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 
 	root := &discordgo.Message{
 		ID:      "root",
+		GuildID: "guild-1",
 		Content: "root message",
-		Author:  &discordgo.User{Username: "alice"},
+		Author:  &discordgo.User{ID: "user-alice", Username: "alice"},
 	}
 
 	reply := &discordgo.Message{
 		ID:      "reply",
+		GuildID: "guild-1",
 		Content: "middle reply",
-		Author:  &discordgo.User{Username: "bob"},
+		Author:  &discordgo.User{ID: "user-bob", Username: "bob"},
 		MessageReference: &discordgo.MessageReference{
 			MessageID: "root",
 		},
@@ -208,7 +224,7 @@ func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 		ID:      "mention",
 		GuildID: "guild-1",
 		Content: "@greg latest reply",
-		Author:  &discordgo.User{Username: "carol"},
+		Author:  &discordgo.User{ID: "user-carol", Username: "carol"},
 		MessageReference: &discordgo.MessageReference{
 			MessageID: "reply",
 		},
@@ -220,15 +236,15 @@ func TestBuildContextMessagesIncludesFullReplyChain(t *testing.T) {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
 
-	if len(messages) != 4 {
-		t.Fatalf("expected 4 messages, got %d", len(messages))
+	if len(messages) != 5 {
+		t.Fatalf("expected 5 messages, got %d", len(messages))
 	}
 
-	if got, want := messageTextContent(t, messages[1]), "Earlier reply chain message:\nAuthor: alice\nContent: root message"; got != want {
+	if got, want := messageTextContent(t, messages[2]), "Earlier reply chain message:\nAuthor display name: alice\nAuthor username: alice\nAuthor mention: <@user-alice>\nAuthor ID: user-alice\nContent: root message"; got != want {
 		t.Fatalf("expected root context %q, got %q", want, got)
 	}
 
-	if got, want := messageTextContent(t, messages[2]), "Earlier reply chain message:\nAuthor: bob\nContent: middle reply"; got != want {
+	if got, want := messageTextContent(t, messages[3]), "Earlier reply chain message:\nAuthor display name: bob\nAuthor username: bob\nAuthor mention: <@user-bob>\nAuthor ID: user-bob\nContent: middle reply"; got != want {
 		t.Fatalf("expected reply context %q, got %q", want, got)
 	}
 }
@@ -257,9 +273,9 @@ func TestBuildContextMessagesIncludesImageParts(t *testing.T) {
 		t.Fatalf("buildContextMessages returned error: %v", err)
 	}
 
-	parts, ok := messages[1].Content.([]openrouter.ContentPart)
+	parts, ok := messages[2].Content.([]openrouter.ContentPart)
 	if !ok {
-		t.Fatalf("expected multipart content, got %T", messages[1].Content)
+		t.Fatalf("expected multipart content, got %T", messages[2].Content)
 	}
 
 	if len(parts) != 2 {
@@ -273,6 +289,25 @@ func TestBuildContextMessagesIncludesImageParts(t *testing.T) {
 	}
 	if parts[1].ImageURL == nil || parts[1].ImageURL.URL != "https://cdn.discordapp.com/test.png" {
 		t.Fatalf("unexpected image part: %#v", parts[1].ImageURL)
+	}
+}
+
+func TestRenderMessageContextUsesMessageMemberDisplayName(t *testing.T) {
+	t.Parallel()
+
+	msg := &discordgo.Message{
+		GuildID: "guild-1",
+		Content: "hello",
+		Author:  &discordgo.User{ID: "user-1", Username: "andre"},
+		Member: &discordgo.Member{
+			Nick: "Greg Fan",
+		},
+	}
+
+	got := renderMessageContext(&discordgo.Session{}, msg)
+	want := "Author display name: Greg Fan\nAuthor username: andre\nAuthor mention: <@user-1>\nAuthor ID: user-1\nContent: hello"
+	if got != want {
+		t.Fatalf("expected context %q, got %q", want, got)
 	}
 }
 
