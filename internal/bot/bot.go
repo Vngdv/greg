@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -23,6 +26,7 @@ const (
 	maxGuildEmojis      = 100
 	commandRemember     = "remember"
 	commandIndexPDF     = "index this pdf"
+	maxSendAttempts     = 3
 )
 
 type completer interface {
@@ -296,7 +300,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 
 	chunks := splitDiscordMessage(response)
 	for _, chunk := range chunks {
-		if _, err := s.ChannelMessageSendComplex(event.ChannelID, &discordgo.MessageSend{
+		if _, err := b.sendDiscordMessage(s, event.ChannelID, &discordgo.MessageSend{
 			Content: chunk,
 			Reference: &discordgo.MessageReference{
 				MessageID: event.ID,
@@ -306,7 +310,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 			AllowedMentions: &discordgo.MessageAllowedMentions{
 				RepliedUser: false,
 			},
-		}); err != nil {
+		}, "send response", "guild_id", event.GuildID, "channel_id", event.ChannelID, "message_id", event.ID); err != nil {
 			b.logger.Error("send response", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
 			return
 		}
@@ -996,7 +1000,7 @@ func (b *Bot) replyPlain(s *discordgo.Session, msg *discordgo.Message, content s
 		"message_id", msg.ID,
 		"content_preview", previewForLog(content),
 	)
-	_, err := s.ChannelMessageSendComplex(msg.ChannelID, &discordgo.MessageSend{
+	_, err := b.sendDiscordMessage(s, msg.ChannelID, &discordgo.MessageSend{
 		Content: content,
 		Reference: &discordgo.MessageReference{
 			MessageID: msg.ID,
@@ -1006,7 +1010,7 @@ func (b *Bot) replyPlain(s *discordgo.Session, msg *discordgo.Message, content s
 		AllowedMentions: &discordgo.MessageAllowedMentions{
 			RepliedUser: false,
 		},
-	})
+	}, "send plain reply", "guild_id", msg.GuildID, "channel_id", msg.ChannelID, "message_id", msg.ID)
 	return err
 }
 
@@ -1056,4 +1060,99 @@ func previewForLog(value string) string {
 		return value
 	}
 	return value[:177] + "..."
+}
+
+func (b *Bot) sendDiscordMessage(sender pollSender, channelID string, data *discordgo.MessageSend, operation string, attrs ...any) (*discordgo.Message, error) {
+	if sender == nil {
+		return nil, errors.New("discord sender was nil")
+	}
+
+	message := cloneMessageSend(data)
+	var lastErr error
+	for attempt := 1; attempt <= maxSendAttempts; attempt++ {
+		sent, err := sender.ChannelMessageSendComplex(channelID, message)
+		if err == nil {
+			return sent, nil
+		}
+		lastErr = err
+
+		if isUnknownMessageReferenceError(err) && message.Reference != nil {
+			if b.logger != nil {
+				b.logger.Warn(operation+" falling back to non-reply send", append(attrs, "attempt", attempt, "error", err)...)
+			}
+			message.Reference = nil
+			continue
+		}
+
+		if attempt < maxSendAttempts && shouldRetryDiscordError(err) && sleepSendRetry(attempt) == nil {
+			if b.logger != nil {
+				b.logger.Warn(operation+" retrying after transient discord error", append(attrs, "attempt", attempt, "error", err)...)
+			}
+			continue
+		}
+
+		return nil, err
+	}
+
+	return nil, lastErr
+}
+
+func cloneMessageSend(data *discordgo.MessageSend) *discordgo.MessageSend {
+	if data == nil {
+		return &discordgo.MessageSend{}
+	}
+
+	cloned := *data
+	if data.Reference != nil {
+		reference := *data.Reference
+		cloned.Reference = &reference
+	}
+	if data.AllowedMentions != nil {
+		allowedMentions := *data.AllowedMentions
+		cloned.AllowedMentions = &allowedMentions
+	}
+	return &cloned
+}
+
+func isUnknownMessageReferenceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "MESSAGE_REFERENCE_UNKNOWN_MESSAGE")
+}
+
+func shouldRetryDiscordError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return shouldRetryDiscordTransportError(err) ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "timeout")
+}
+
+func shouldRetryDiscordTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
+		return true
+	}
+
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		strings.Contains(strings.ToLower(err.Error()), "connection reset by peer") ||
+		strings.Contains(strings.ToLower(err.Error()), "broken pipe") ||
+		strings.Contains(strings.ToLower(err.Error()), "bad handshake")
+}
+
+func sleepSendRetry(attempt int) error {
+	delay := time.Duration(attempt*attempt) * 250 * time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	<-timer.C
+	return nil
 }

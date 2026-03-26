@@ -3,6 +3,8 @@ package openrouter
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -174,4 +176,43 @@ func TestChatWithModelOverridesDefaultModel(t *testing.T) {
 	if result.Content != "ok" {
 		t.Fatalf("expected response %q, got %q", "ok", result.Content)
 	}
+}
+
+func TestChatWithModelRetriesTransientTransportError(t *testing.T) {
+	t.Parallel()
+
+	attempts := 0
+	client := NewTestClient("https://example.com", "api-key", "default-model", 2*time.Second, slog.Default())
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, errors.New("read tcp 127.0.0.1:1234->127.0.0.1:443: read: connection reset by peer")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok after retry"}}]}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+		Timeout: 2 * time.Second,
+	}
+
+	result, err := client.ChatWithModel(context.Background(), "", []Message{{Role: "user", Content: "ping"}}, nil)
+	if err != nil {
+		t.Fatalf("ChatWithModel returned error: %v", err)
+	}
+	if result.Content != "ok after retry" {
+		t.Fatalf("expected retried response, got %q", result.Content)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

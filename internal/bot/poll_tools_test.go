@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 
@@ -47,11 +48,21 @@ func (f *fakeToolClient) ChatWithModel(_ context.Context, model string, _ []open
 type fakePollSender struct {
 	channelID string
 	data      *discordgo.MessageSend
+	errs      []error
+	attempts  int
 }
 
 func (f *fakePollSender) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	f.attempts++
 	f.channelID = channelID
 	f.data = data
+	if len(f.errs) > 0 {
+		err := f.errs[0]
+		f.errs = f.errs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &discordgo.Message{ID: "poll-message"}, nil
 }
 
@@ -151,5 +162,38 @@ func TestCompleteConversationWithToolsCreatesPollAndReturnsFinalText(t *testing.
 	}
 	if len(client.models) == 0 || client.models[0] != "x-ai/grok-4.1" {
 		t.Fatalf("expected model override to be forwarded, got %#v", client.models)
+	}
+}
+
+func TestSendDiscordMessageFallsBackWithoutReference(t *testing.T) {
+	t.Parallel()
+
+	sender := &fakePollSender{
+		errs: []error{
+			errors.New(`HTTP 400 Bad Request, {"message":"Invalid Form Body","errors":{"message_reference":{"_errors":[{"code":"MESSAGE_REFERENCE_UNKNOWN_MESSAGE","message":"Unknown message"}]}}}`),
+			nil,
+		},
+	}
+	b := &Bot{logger: slog.Default()}
+
+	sent, err := b.sendDiscordMessage(sender, "channel-1", &discordgo.MessageSend{
+		Content: "hello",
+		Reference: &discordgo.MessageReference{
+			MessageID: "missing-message",
+			ChannelID: "channel-1",
+			GuildID:   "guild-1",
+		},
+	}, "send response")
+	if err != nil {
+		t.Fatalf("sendDiscordMessage returned error: %v", err)
+	}
+	if sent == nil || sent.ID != "poll-message" {
+		t.Fatalf("expected successful send after fallback, got %#v", sent)
+	}
+	if sender.attempts != 2 {
+		t.Fatalf("expected 2 send attempts, got %d", sender.attempts)
+	}
+	if sender.data == nil || sender.data.Reference != nil {
+		t.Fatalf("expected retry without message reference, got %#v", sender.data)
 	}
 }

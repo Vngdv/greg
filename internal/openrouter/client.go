@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	"greg/internal/config"
@@ -16,6 +19,8 @@ import (
 
 const completionsPath = "/chat/completions"
 const embeddingsPath = "/embeddings"
+
+const maxRequestAttempts = 3
 
 type Client struct {
 	baseURL         string
@@ -150,19 +155,20 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefin
 
 func (c *Client) ChatWithModel(ctx context.Context, model string, messages []Message, tools []ToolDefinition) (ChatResult, error) {
 	effectiveModel := c.chatModel(model)
+	plugins := c.plugins()
 	if c.logger != nil {
 		c.logger.Debug("starting openrouter chat completion",
 			"model", effectiveModel,
 			"message_count", len(messages),
 			"tool_count", len(tools),
-			"plugin_count", len(c.plugins()),
+			"plugin_count", len(plugins),
 		)
 	}
 
 	payload := chatCompletionRequest{
 		Model:    effectiveModel,
 		Messages: messages,
-		Plugins:  c.plugins(),
+		Plugins:  plugins,
 		Tools:    tools,
 	}
 
@@ -171,28 +177,9 @@ func (c *Client) ChatWithModel(ctx context.Context, model string, messages []Mes
 		return ChatResult{}, fmt.Errorf("marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+completionsPath, bytes.NewReader(body))
+	responseBody, err := c.postJSONWithRetry(ctx, completionsPath, body, 1<<20, effectiveModel, "do request", "read response", "openrouter returned")
 	if err != nil {
-		return ChatResult{}, fmt.Errorf("create request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Title", "greg")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return ChatResult{}, fmt.Errorf("do request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return ChatResult{}, fmt.Errorf("read response: %w", err)
-	}
-
-	if resp.StatusCode >= http.StatusBadRequest {
-		return ChatResult{}, fmt.Errorf("openrouter returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+		return ChatResult{}, err
 	}
 
 	var decoded chatCompletionResponse
@@ -249,28 +236,9 @@ func (c *Client) EmbedTexts(ctx context.Context, inputs []string) ([][]float64, 
 		return nil, fmt.Errorf("marshal embeddings request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+embeddingsPath, bytes.NewReader(body))
+	responseBody, err := c.postJSONWithRetry(ctx, embeddingsPath, body, 2<<20, c.embeddingModel, "do embeddings request", "read embeddings response", "openrouter embeddings returned")
 	if err != nil {
-		return nil, fmt.Errorf("create embeddings request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Title", "greg")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("do embeddings request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read embeddings response: %w", err)
-	}
-
-	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, fmt.Errorf("openrouter embeddings returned %s: %s", resp.Status, strings.TrimSpace(string(responseBody)))
+		return nil, err
 	}
 
 	var decoded embeddingsResponse
@@ -420,4 +388,107 @@ func (c *Client) chatModel(override string) string {
 		return override
 	}
 	return c.model
+}
+
+func (c *Client) postJSONWithRetry(ctx context.Context, path string, body []byte, limit int64, model string, doPrefix string, readPrefix string, statusPrefix string) ([]byte, error) {
+	var lastErr error
+	for attempt := 1; attempt <= maxRequestAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+		if err != nil {
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Title", "greg")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", doPrefix, err)
+			if attempt < maxRequestAttempts && shouldRetryTransportError(err) && sleepRetry(ctx, attempt) == nil {
+				c.logRetry("retrying openrouter request after transport error", model, attempt, lastErr)
+				continue
+			}
+			return nil, lastErr
+		}
+
+		responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))
+		closeErr := resp.Body.Close()
+		if readErr == nil && closeErr != nil {
+			readErr = closeErr
+		}
+		if readErr != nil {
+			lastErr = fmt.Errorf("%s: %w", readPrefix, readErr)
+			if attempt < maxRequestAttempts && shouldRetryTransportError(readErr) && sleepRetry(ctx, attempt) == nil {
+				c.logRetry("retrying openrouter request after response read error", model, attempt, lastErr)
+				continue
+			}
+			return nil, lastErr
+		}
+
+		if resp.StatusCode >= http.StatusBadRequest {
+			lastErr = fmt.Errorf("%s %s: %s", statusPrefix, resp.Status, strings.TrimSpace(string(responseBody)))
+			if attempt < maxRequestAttempts && shouldRetryHTTPStatus(resp.StatusCode) && sleepRetry(ctx, attempt) == nil {
+				c.logRetry("retrying openrouter request after upstream status", model, attempt, lastErr)
+				continue
+			}
+			return nil, lastErr
+		}
+
+		return responseBody, nil
+	}
+
+	return nil, lastErr
+}
+
+func (c *Client) logRetry(message string, model string, attempt int, err error) {
+	if c.logger == nil {
+		return
+	}
+	c.logger.Warn(message,
+		"model", model,
+		"attempt", attempt,
+		"max_attempts", maxRequestAttempts,
+		"error", err,
+	)
+}
+
+func shouldRetryHTTPStatus(statusCode int) bool {
+	switch statusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return statusCode >= http.StatusInternalServerError
+	}
+}
+
+func shouldRetryTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
+		return true
+	}
+
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		strings.Contains(strings.ToLower(err.Error()), "connection reset by peer") ||
+		strings.Contains(strings.ToLower(err.Error()), "broken pipe") ||
+		strings.Contains(strings.ToLower(err.Error()), "bad handshake")
+}
+
+func sleepRetry(ctx context.Context, attempt int) error {
+	delay := time.Duration(attempt*attempt) * 250 * time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

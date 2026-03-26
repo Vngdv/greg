@@ -179,7 +179,7 @@ func (b *Bot) executeCreatePollTool(_ context.Context, msg *discordgo.Message, r
 		return pollToolResult{OK: false, Error: err.Error()}
 	}
 
-	message, err := b.pollSender.ChannelMessageSendComplex(msg.ChannelID, &discordgo.MessageSend{
+	message, err := b.sendDiscordMessage(b.pollSender, msg.ChannelID, &discordgo.MessageSend{
 		Poll: buildDiscordPoll(normalized),
 		Reference: &discordgo.MessageReference{
 			MessageID: msg.ID,
@@ -189,7 +189,7 @@ func (b *Bot) executeCreatePollTool(_ context.Context, msg *discordgo.Message, r
 		AllowedMentions: &discordgo.MessageAllowedMentions{
 			RepliedUser: false,
 		},
-	})
+	}, "create discord poll", "guild_id", msg.GuildID, "channel_id", msg.ChannelID, "message_id", msg.ID)
 	if err != nil {
 		b.logger.Error("create discord poll", "channel_id", msg.ChannelID, "message_id", msg.ID, "error", err)
 		return pollToolResult{OK: false, Error: fmt.Sprintf("discord poll creation failed: %v", err)}
