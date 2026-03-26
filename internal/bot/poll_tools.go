@@ -53,6 +53,14 @@ func (b *Bot) completeConversationWithTools(ctx context.Context, model string, m
 	tools := pollToolDefinitions()
 
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
+		b.logger.Debug("running tool-capable completion",
+			"message_id", msg.ID,
+			"channel_id", msg.ChannelID,
+			"guild_id", msg.GuildID,
+			"model", model,
+			"iteration", iteration+1,
+			"conversation_messages", len(conversation),
+		)
 		result, err := b.client.ChatWithModel(ctx, model, conversation, tools)
 		if err != nil {
 			return "", err
@@ -71,10 +79,27 @@ func (b *Bot) completeConversationWithTools(ctx context.Context, model string, m
 		conversation = append(conversation, openrouter.AssistantToolCallsMessage(result.Content, result.ToolCalls))
 
 		for _, toolCall := range result.ToolCalls {
+			b.logger.Info("executing model tool call",
+				"message_id", msg.ID,
+				"channel_id", msg.ChannelID,
+				"guild_id", msg.GuildID,
+				"tool_name", toolCall.Function.Name,
+				"tool_call_id", toolCall.ID,
+			)
 			toolResult := b.executeToolCall(ctx, msg, toolCall)
 			if toolResult.OK {
 				lastToolMessage = toolResult.Message
 			}
+			b.logger.Info("tool call completed",
+				"message_id", msg.ID,
+				"channel_id", msg.ChannelID,
+				"guild_id", msg.GuildID,
+				"tool_name", toolCall.Function.Name,
+				"tool_call_id", toolCall.ID,
+				"ok", toolResult.OK,
+				"result_message", toolResult.Message,
+				"error", toolResult.Error,
+			)
 			conversation = append(conversation, openrouter.ToolResultMessage(toolCall.ID, mustJSON(toolResult)))
 		}
 	}

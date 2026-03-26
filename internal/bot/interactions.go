@@ -141,6 +141,13 @@ func (b *Bot) onInteractionCreate(s *discordgo.Session, event *discordgo.Interac
 		return
 	}
 
+	b.logger.Debug("received discord interaction",
+		"type", int(event.Type),
+		"guild_id", event.GuildID,
+		"channel_id", event.ChannelID,
+		"user_id", interactionUserID(event),
+	)
+
 	switch event.Type {
 	case discordgo.InteractionApplicationCommand:
 		b.handleApplicationCommand(s, event)
@@ -158,6 +165,12 @@ func (b *Bot) handleApplicationCommand(s *discordgo.Session, event *discordgo.In
 	}
 
 	path, leafOptions := commandRoute(data.Options)
+	b.logger.Info("handling slash command",
+		"guild_id", event.GuildID,
+		"channel_id", event.ChannelID,
+		"user_id", interactionUserID(event),
+		"route", strings.Join(path, "/"),
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

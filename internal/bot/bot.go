@@ -59,6 +59,13 @@ type commandInfo struct {
 	queryText    string
 }
 
+type messageHandlingDecision struct {
+	handle         bool
+	reason         string
+	directMention  bool
+	botRoleMention bool
+}
+
 type Bot struct {
 	session      *discordgo.Session
 	client       completer
@@ -116,18 +123,36 @@ func (b *Bot) Close(_ context.Context) error {
 
 func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCreate) {
 	botUser := s.State.User
-	if !shouldHandleMessage(s, event, botUser) {
-		if botUser == nil {
-			b.logger.Warn("discord state user unavailable")
-		}
+	decision := evaluateMessageHandling(s, event, botUser)
+	if !decision.handle {
+		b.logIgnoredMessage(event, decision)
 		return
 	}
+
+	b.logger.Info("handling discord message",
+		"guild_id", event.GuildID,
+		"channel_id", event.ChannelID,
+		"message_id", event.ID,
+		"author_id", authorID(event.Message),
+		"direct_mention", decision.directMention,
+		"bot_role_mention", decision.botRoleMention,
+		"content_preview", previewForLog(event.Message.Content),
+	)
 
 	if err := s.ChannelTyping(event.ChannelID); err != nil {
 		b.logger.Debug("send typing indicator", "error", err)
 	}
 
 	command := parseCommand(event.Message.Content)
+	b.logger.Debug("parsed message command",
+		"guild_id", event.GuildID,
+		"channel_id", event.ChannelID,
+		"message_id", event.ID,
+		"remember", command.remember,
+		"index_pdf", command.indexPDF,
+		"query_preview", previewForLog(command.queryText),
+		"remember_preview", previewForLog(command.rememberText),
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -152,6 +177,13 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 			}
 			return
 		}
+		b.logger.Info("saved explicit memory",
+			"guild_id", event.GuildID,
+			"channel_id", event.ChannelID,
+			"message_id", event.ID,
+			"author_id", event.Author.ID,
+			"content_preview", previewForLog(rememberText),
+		)
 		notes = append(notes, "Saved that to long-term memory.")
 	}
 
@@ -170,6 +202,13 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 			}
 			return
 		}
+		b.logger.Info("indexed pdf attachments",
+			"guild_id", event.GuildID,
+			"channel_id", event.ChannelID,
+			"message_id", event.ID,
+			"attachment_count", len(event.Message.Attachments),
+			"notes", strings.Join(ingestNotes, " | "),
+		)
 		notes = append(notes, ingestNotes...)
 	}
 
@@ -179,9 +218,24 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 	retrievedPrompt, err := b.memory.RetrievePrompt(ctx, event.GuildID, queryText)
 	if err != nil {
 		b.logger.Error("retrieve rag prompt", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
+	} else {
+		b.logger.Debug("retrieved rag context",
+			"guild_id", event.GuildID,
+			"channel_id", event.ChannelID,
+			"message_id", event.ID,
+			"query_preview", previewForLog(queryText),
+			"retrieved", strings.TrimSpace(retrievedPrompt) != "",
+			"retrieved_preview", previewForLog(retrievedPrompt),
+		)
 	}
 
 	if responsePrefix != "" && strings.TrimSpace(command.queryText) == "" && !shouldAnswerWithModel(event.Message, command) {
+		b.logger.Info("replying with command acknowledgement only",
+			"guild_id", event.GuildID,
+			"channel_id", event.ChannelID,
+			"message_id", event.ID,
+			"response_preview", previewForLog(responsePrefix),
+		)
 		if err := b.replyPlain(s, event.Message, responsePrefix); err != nil {
 			b.logger.Error("reply command ack", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
 		}
@@ -196,6 +250,13 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 		}
 		return
 	}
+	b.logger.Debug("resolved persona config",
+		"guild_id", event.GuildID,
+		"channel_id", event.ChannelID,
+		"message_id", event.ID,
+		"model", effectiveModel,
+		"system_prompt_preview", previewForLog(systemPrompt),
+	)
 
 	contextMessages, err := b.buildContextMessages(s, event.Message, systemPrompt, retrievedPrompt)
 	if err != nil {
@@ -205,6 +266,12 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 		}
 		return
 	}
+	b.logger.Debug("built model context",
+		"guild_id", event.GuildID,
+		"channel_id", event.ChannelID,
+		"message_id", event.ID,
+		"message_count", len(contextMessages),
+	)
 
 	response, err := b.completeConversationWithTools(ctx, effectiveModel, event.Message, contextMessages)
 	if err != nil {
@@ -219,8 +286,16 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 	if responsePrefix != "" {
 		response = strings.TrimSpace(responsePrefix + "\n\n" + response)
 	}
+	b.logger.Info("model completed discord message",
+		"guild_id", event.GuildID,
+		"channel_id", event.ChannelID,
+		"message_id", event.ID,
+		"model", effectiveModel,
+		"response_preview", previewForLog(response),
+	)
 
-	for _, chunk := range splitDiscordMessage(response) {
+	chunks := splitDiscordMessage(response)
+	for _, chunk := range chunks {
 		if _, err := s.ChannelMessageSendComplex(event.ChannelID, &discordgo.MessageSend{
 			Content: chunk,
 			Reference: &discordgo.MessageReference{
@@ -236,6 +311,12 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 			return
 		}
 	}
+	b.logger.Info("sent discord response",
+		"guild_id", event.GuildID,
+		"channel_id", event.ChannelID,
+		"message_id", event.ID,
+		"chunk_count", len(chunks),
+	)
 
 	if !command.remember && queryText != "" {
 		go b.maybeStoreConversationMemory(event.Message, queryText, response)
@@ -328,7 +409,13 @@ func (b *Bot) maybeStoreConversationMemory(msg *discordgo.Message, queryText, re
 
 	if err := b.memory.MaybeStoreConversationMemory(ctx, msg.GuildID, authorID(msg), msg.ID, queryText, response); err != nil {
 		b.logger.Debug("auto memory skipped", "message_id", msg.ID, "error", err)
+		return
 	}
+	b.logger.Debug("auto memory processing completed",
+		"guild_id", msg.GuildID,
+		"channel_id", msg.ChannelID,
+		"message_id", msg.ID,
+	)
 }
 
 func buildRetrievalQuery(chain []*discordgo.Message, msg *discordgo.Message, override string) string {
@@ -592,21 +679,40 @@ func mentionsUser(msg *discordgo.Message, userID string) bool {
 }
 
 func shouldHandleMessage(s *discordgo.Session, event *discordgo.MessageCreate, botUser *discordgo.User) bool {
+	return evaluateMessageHandling(s, event, botUser).handle
+}
+
+func evaluateMessageHandling(s *discordgo.Session, event *discordgo.MessageCreate, botUser *discordgo.User) messageHandlingDecision {
 	if event == nil || event.Author == nil || botUser == nil || event.Message == nil {
-		return false
+		reason := "missing event, message author, or bot user state"
+		if botUser == nil {
+			reason = "discord state user unavailable"
+		}
+		return messageHandlingDecision{reason: reason}
 	}
 	if event.Author.Bot {
-		return false
+		return messageHandlingDecision{reason: "message author is a bot"}
 	}
 	if event.GuildID == "" {
-		return false
+		return messageHandlingDecision{reason: "message is outside a guild"}
 	}
 
-	if mentionsUser(event.Message, botUser.ID) {
-		return true
+	directMention := mentionsUser(event.Message, botUser.ID)
+	botRoleMention := mentionsBotRole(s, event.Message, botUser.ID)
+	if directMention || botRoleMention {
+		return messageHandlingDecision{
+			handle:         true,
+			reason:         "message explicitly mentioned the bot",
+			directMention:  directMention,
+			botRoleMention: botRoleMention,
+		}
 	}
 
-	return mentionsBotRole(s, event.Message, botUser.ID)
+	return messageHandlingDecision{
+		reason:         "message did not mention the bot directly or via its managed role",
+		directMention:  directMention,
+		botRoleMention: botRoleMention,
+	}
 }
 
 func mentionsBotRole(s *discordgo.Session, msg *discordgo.Message, botUserID string) bool {
@@ -884,6 +990,12 @@ func (b *Bot) replyWithError(s *discordgo.Session, msg *discordgo.Message) error
 }
 
 func (b *Bot) replyPlain(s *discordgo.Session, msg *discordgo.Message, content string) error {
+	b.logger.Debug("sending plain discord reply",
+		"guild_id", msg.GuildID,
+		"channel_id", msg.ChannelID,
+		"message_id", msg.ID,
+		"content_preview", previewForLog(content),
+	)
 	_, err := s.ChannelMessageSendComplex(msg.ChannelID, &discordgo.MessageSend{
 		Content: content,
 		Reference: &discordgo.MessageReference{
@@ -896,4 +1008,52 @@ func (b *Bot) replyPlain(s *discordgo.Session, msg *discordgo.Message, content s
 		},
 	})
 	return err
+}
+
+func (b *Bot) logIgnoredMessage(event *discordgo.MessageCreate, decision messageHandlingDecision) {
+	if b.logger == nil {
+		return
+	}
+
+	contentPreview := ""
+	mentionLike := false
+	attrs := []any{
+		"reason", decision.reason,
+		"direct_mention", decision.directMention,
+		"bot_role_mention", decision.botRoleMention,
+	}
+	if event != nil && event.Message != nil {
+		contentPreview = previewForLog(event.Message.Content)
+		mentionLike = strings.Contains(strings.TrimSpace(event.Message.Content), "<@") || len(event.MentionRoles) > 0
+		attrs = append(attrs,
+			"guild_id", event.GuildID,
+			"channel_id", event.ChannelID,
+			"message_id", event.ID,
+			"author_id", authorID(event.Message),
+			"content_preview", contentPreview,
+		)
+	}
+
+	if decision.reason == "discord state user unavailable" {
+		b.logger.Warn("ignoring discord message", attrs...)
+		return
+	}
+
+	if decision.directMention || decision.botRoleMention || mentionLike {
+		b.logger.Info("ignoring discord message", attrs...)
+		return
+	}
+
+	b.logger.Debug("ignoring discord message", attrs...)
+}
+
+func previewForLog(value string) string {
+	value = strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
+	if value == "" {
+		return ""
+	}
+	if len(value) <= 180 {
+		return value
+	}
+	return value[:177] + "..."
 }

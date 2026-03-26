@@ -149,8 +149,18 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefin
 }
 
 func (c *Client) ChatWithModel(ctx context.Context, model string, messages []Message, tools []ToolDefinition) (ChatResult, error) {
+	effectiveModel := c.chatModel(model)
+	if c.logger != nil {
+		c.logger.Debug("starting openrouter chat completion",
+			"model", effectiveModel,
+			"message_count", len(messages),
+			"tool_count", len(tools),
+			"plugin_count", len(c.plugins()),
+		)
+	}
+
 	payload := chatCompletionRequest{
-		Model:    c.chatModel(model),
+		Model:    effectiveModel,
 		Messages: messages,
 		Plugins:  c.plugins(),
 		Tools:    tools,
@@ -210,6 +220,14 @@ func (c *Client) ChatWithModel(ctx context.Context, model string, messages []Mes
 
 	if result.Content == "" && len(result.ToolCalls) == 0 {
 		return ChatResult{}, fmt.Errorf("openrouter response did not include content or tool calls")
+	}
+
+	if c.logger != nil {
+		c.logger.Debug("completed openrouter chat completion",
+			"model", effectiveModel,
+			"tool_call_count", len(result.ToolCalls),
+			"content_preview", previewLogContent(result.Content),
+		)
 	}
 
 	return result, nil
@@ -296,6 +314,17 @@ func extractContent(raw json.RawMessage) (string, error) {
 	}
 
 	return "", fmt.Errorf("unsupported response content format")
+}
+
+func previewLogContent(value string) string {
+	value = strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
+	if value == "" {
+		return ""
+	}
+	if len(value) <= 180 {
+		return value
+	}
+	return value[:177] + "..."
 }
 
 func TextMessage(role, text string) Message {
