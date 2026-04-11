@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,6 +39,12 @@ type completer interface {
 
 type pollSender interface {
 	ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error)
+}
+
+type toolDiscordClient interface {
+	pollSender
+	ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string, options ...discordgo.RequestOption) ([]*discordgo.Message, error)
+	ChannelMessageEditComplex(m *discordgo.MessageEdit, options ...discordgo.RequestOption) (*discordgo.Message, error)
 }
 
 type memoryStore interface {
@@ -72,6 +79,7 @@ type messageHandlingDecision struct {
 
 type Bot struct {
 	session      *discordgo.Session
+	discord      toolDiscordClient
 	client       completer
 	memory       memoryStore
 	logger       *slog.Logger
@@ -80,7 +88,8 @@ type Bot struct {
 	version      string
 	ownerID      string
 	startedAt    time.Time
-	pollSender   pollSender
+	pendingMu    sync.Mutex
+	pending      map[string]*pendingHistoryConsent
 }
 
 func New(cfg config.Config, client completer, memory memoryStore, logger *slog.Logger) (*Bot, error) {
@@ -93,6 +102,7 @@ func New(cfg config.Config, client completer, memory memoryStore, logger *slog.L
 
 	b := &Bot{
 		session:      session,
+		discord:      session,
 		client:       client,
 		memory:       memory,
 		logger:       logger,
@@ -100,7 +110,7 @@ func New(cfg config.Config, client completer, memory memoryStore, logger *slog.L
 		model:        cfg.OpenRouterModel,
 		version:      cfg.Version,
 		ownerID:      cfg.OwnerDiscordID,
-		pollSender:   session,
+		pending:      make(map[string]*pendingHistoryConsent),
 	}
 
 	session.AddHandler(b.onMessageCreate)
@@ -262,68 +272,22 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, event *discordgo.MessageCrea
 		"system_prompt_preview", previewForLog(systemPrompt),
 	)
 
-	contextMessages, err := b.buildContextMessages(s, event.Message, systemPrompt, retrievedPrompt)
-	if err != nil {
-		b.logger.Error("build context", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
-		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
-			b.logger.Error("reply with error", "channel_id", event.ChannelID, "message_id", event.ID, "error", sendErr)
-		}
-		return
+	req := &conversationRequest{
+		Message:                 event.Message,
+		Model:                   effectiveModel,
+		SystemPrompt:            systemPrompt,
+		RetrievedPrompt:         retrievedPrompt,
+		ResponsePrefix:          responsePrefix,
+		QueryText:               queryText,
+		StoreConversationMemory: !command.remember && queryText != "",
 	}
-	b.logger.Debug("built model context",
-		"guild_id", event.GuildID,
-		"channel_id", event.ChannelID,
-		"message_id", event.ID,
-		"message_count", len(contextMessages),
-	)
 
-	response, err := b.completeConversationWithTools(ctx, effectiveModel, event.Message, contextMessages)
-	if err != nil {
+	if err := b.runConversationRequest(ctx, req, conversationRunOptions{EnableHistoryTool: true}); err != nil {
 		b.logger.Error("complete message", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
 		if sendErr := b.replyWithError(s, event.Message); sendErr != nil {
 			b.logger.Error("reply with error", "channel_id", event.ChannelID, "message_id", event.ID, "error", sendErr)
 		}
 		return
-	}
-
-	response = strings.TrimSpace(response)
-	if responsePrefix != "" {
-		response = strings.TrimSpace(responsePrefix + "\n\n" + response)
-	}
-	b.logger.Info("model completed discord message",
-		"guild_id", event.GuildID,
-		"channel_id", event.ChannelID,
-		"message_id", event.ID,
-		"model", effectiveModel,
-		"response_preview", previewForLog(response),
-	)
-
-	chunks := splitDiscordMessage(response)
-	for _, chunk := range chunks {
-		if _, err := b.sendDiscordMessage(s, event.ChannelID, &discordgo.MessageSend{
-			Content: chunk,
-			Reference: &discordgo.MessageReference{
-				MessageID: event.ID,
-				ChannelID: event.ChannelID,
-				GuildID:   event.GuildID,
-			},
-			AllowedMentions: &discordgo.MessageAllowedMentions{
-				RepliedUser: false,
-			},
-		}, "send response", "guild_id", event.GuildID, "channel_id", event.ChannelID, "message_id", event.ID); err != nil {
-			b.logger.Error("send response", "channel_id", event.ChannelID, "message_id", event.ID, "error", err)
-			return
-		}
-	}
-	b.logger.Info("sent discord response",
-		"guild_id", event.GuildID,
-		"channel_id", event.ChannelID,
-		"message_id", event.ID,
-		"chunk_count", len(chunks),
-	)
-
-	if !command.remember && queryText != "" {
-		go b.maybeStoreConversationMemory(event.Message, queryText, response)
 	}
 }
 
@@ -351,6 +315,10 @@ func (b *Bot) resolvePersonaConfig(ctx context.Context, guildID string) (string,
 }
 
 func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message, systemPrompt, retrievedPrompt string) ([]openrouter.Message, error) {
+	return b.buildContextMessagesWithRecentHistory(s, msg, systemPrompt, retrievedPrompt, nil, "")
+}
+
+func (b *Bot) buildContextMessagesWithRecentHistory(s *discordgo.Session, msg *discordgo.Message, systemPrompt, retrievedPrompt string, recentHistory []*discordgo.Message, extraSystemNote string) ([]openrouter.Message, error) {
 	if msg == nil {
 		return nil, errors.New("message was nil")
 	}
@@ -363,6 +331,10 @@ func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message,
 		messages = append(messages, openrouter.TextMessage("system", retrievedPrompt))
 	}
 
+	if strings.TrimSpace(extraSystemNote) != "" {
+		messages = append(messages, openrouter.TextMessage("system", extraSystemNote))
+	}
+
 	messages = append(messages, openrouter.TextMessage("system", "When directly addressing a Discord user, prefer the provided author mention token exactly as written instead of guessing from the username or nickname."))
 
 	if guildEmojiMessage, ok := buildGuildEmojiContextMessage(s, msg.GuildID); ok {
@@ -371,6 +343,10 @@ func (b *Bot) buildContextMessages(s *discordgo.Session, msg *discordgo.Message,
 
 	for _, referenced := range resolveReplyChain(s, msg) {
 		messages = append(messages, openrouter.PartsMessage("user", formatReferencedMessageParts(s, referenced)))
+	}
+
+	for _, historyMessage := range recentHistory {
+		messages = append(messages, openrouter.PartsMessage("user", formatRecentHistoryMessageParts(s, historyMessage)))
 	}
 
 	messages = append(messages, openrouter.PartsMessage("user", formatMentionMessageParts(s, msg)))
@@ -775,6 +751,10 @@ func formatReferencedMessageParts(s *discordgo.Session, msg *discordgo.Message) 
 
 func formatMentionMessageParts(s *discordgo.Session, msg *discordgo.Message) []openrouter.ContentPart {
 	return buildMessageParts("Mention message:\n"+renderMessageContext(s, msg), collectImageURLs(msg))
+}
+
+func formatRecentHistoryMessageParts(s *discordgo.Session, msg *discordgo.Message) []openrouter.ContentPart {
+	return buildMessageParts("Recent channel history message:\n"+renderMessageContext(s, msg), collectImageURLs(msg))
 }
 
 func buildMessageParts(text string, imageURLs []string) []openrouter.ContentPart {

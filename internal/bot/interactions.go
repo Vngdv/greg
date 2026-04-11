@@ -291,6 +291,11 @@ func (b *Bot) handleMessageComponent(s *discordgo.Session, event *discordgo.Inte
 		return
 	}
 
+	if parts[0] == customIDHistoryConsent {
+		b.handleHistoryConsentComponent(s, event, parts)
+		return
+	}
+
 	state, ok := parseOwnerBrowserState(parts)
 	if !ok {
 		return
@@ -354,6 +359,47 @@ func (b *Bot) handleMessageComponent(s *discordgo.Session, event *discordgo.Inte
 			Components: components,
 		},
 	})
+}
+
+func (b *Bot) handleHistoryConsentComponent(s *discordgo.Session, event *discordgo.InteractionCreate, parts []string) {
+	if len(parts) < 3 {
+		_ = b.replyEphemeral(event, "That history request is invalid.")
+		return
+	}
+
+	var decision string
+	switch parts[1] {
+	case historyConsentAllowAction:
+		decision = "approved"
+	case historyConsentSkipAction:
+		decision = "denied"
+	default:
+		_ = b.replyEphemeral(event, "That history request action is invalid.")
+		return
+	}
+
+	pending, status := b.takePendingHistoryConsentForUser(parts[2], interactionUserID(event))
+	switch status {
+	case "missing":
+		_ = b.replyEphemeral(event, "That history request has already expired or been handled.")
+		return
+	case "forbidden":
+		_ = b.replyEphemeral(event, "This history request belongs to another user.")
+		return
+	}
+
+	content := historyConsentResolvedContent(decision, pending)
+	if err := s.InteractionRespond(event.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseUpdateMessage,
+		Data: &discordgo.InteractionResponseData{
+			Content:    content,
+			Components: []discordgo.MessageComponent{},
+		},
+	}); err != nil {
+		b.logger.Error("update history consent prompt", "message_id", parts[2], "error", err)
+	}
+
+	go b.resumePendingHistoryRequest(pending, decision)
 }
 
 func (b *Bot) respondInfo(ctx context.Context, _ *discordgo.Session, event *discordgo.InteractionCreate) {

@@ -291,6 +291,48 @@ func TestBuildContextMessagesIncludesImageParts(t *testing.T) {
 	}
 }
 
+func TestBuildContextMessagesWithRecentHistoryIncludesExtraMessagesBeforeMention(t *testing.T) {
+	t.Parallel()
+
+	b := &Bot{
+		systemPrompt: "You are greg.",
+	}
+
+	msg := &discordgo.Message{
+		GuildID: "guild-1",
+		Content: "Hi @greg",
+		Author:  &discordgo.User{ID: "user-bob", Username: "bob"},
+	}
+	history := []*discordgo.Message{
+		{
+			GuildID: "guild-1",
+			Content: "Earlier channel context",
+			Author:  &discordgo.User{ID: "user-alice", Username: "alice"},
+		},
+	}
+
+	messages, err := b.buildContextMessagesWithRecentHistory(&discordgo.Session{}, msg, b.systemPrompt, "", history, "History was approved.")
+	if err != nil {
+		t.Fatalf("buildContextMessagesWithRecentHistory returned error: %v", err)
+	}
+
+	if len(messages) != 5 {
+		t.Fatalf("expected 5 messages, got %d", len(messages))
+	}
+
+	if got := messageTextContent(t, messages[1]); got != "History was approved." {
+		t.Fatalf("expected extra system note, got %q", got)
+	}
+
+	if got, want := messageTextContent(t, messages[3]), "Recent channel history message:\nAuthor display name: alice\nAuthor username: alice\nAuthor mention: <@user-alice>\nAuthor ID: user-alice\nContent: Earlier channel context"; got != want {
+		t.Fatalf("expected recent history context %q, got %q", want, got)
+	}
+
+	if got := messageTextContent(t, messages[4]); !strings.Contains(got, "Mention message:") {
+		t.Fatalf("expected mention context last, got %q", got)
+	}
+}
+
 func TestRenderMessageContextUsesMessageMemberDisplayName(t *testing.T) {
 	t.Parallel()
 
