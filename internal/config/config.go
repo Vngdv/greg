@@ -47,7 +47,7 @@ func Load() (Config, error) {
 		OpenRouterEmbeddingModel:  strings.TrimSpace(os.Getenv("OPENROUTER_EMBEDDING_MODEL")),
 		SystemPrompt:              strings.TrimSpace(os.Getenv("GREG_SYSTEM_PROMPT")),
 		Version:                   valueOrDefault("VERSION", "dev"),
-		OwnerDiscordID:            valueOrDefault("BOT_OWNER_DISCORD_ID", "138701123564339201"),
+		OwnerDiscordID:            strings.TrimSpace(os.Getenv("BOT_OWNER_DISCORD_ID")),
 		OpenRouterBaseURL:         valueOrDefault("OPENROUTER_BASE_URL", defaultOpenRouterBaseURL),
 		OpenRouterEnableWebSearch: parseWebSearchDefault(os.Getenv("OPENROUTER_ENABLE_WEB_SEARCH"), os.Getenv("OPENROUTER_MODEL")),
 		OpenRouterWebSearchEngine: valueOrDefault("OPENROUTER_WEB_SEARCH_ENGINE", "native"),

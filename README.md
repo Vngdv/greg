@@ -1,107 +1,136 @@
 # greg
 
-`greg` is a Discord bot written in Go. It only responds when it is explicitly mentioned in a guild channel, either by direct bot mention or by mentioning the bot's own managed role, and it sends OpenRouter the mention message plus the replied-to message as context when one exists.
+**A Discord bot in Go that answers through OpenRouter. It has per-server memory, PDF retrieval (RAG), configurable personas and tool calling.**
 
-## Behavior
+greg stays quiet until someone mentions it. Then it builds a context from the Discord conversation (reply chain, images, server emojis), adds relevant long-term memories and PDF passages from a local SQLite vector store, and asks an OpenRouter model for an answer. The model can call tools, for example to create a Discord poll or, after the user agrees, to read recent channel history.
 
-- Ignores DMs.
-- Ignores messages from bots.
-- Ignores messages that do not explicitly mention the bot user or the bot's own managed role.
-- Includes the full mention message, including `@greg`, in the OpenRouter request.
-- Includes image attachments and embed images in the OpenRouter context when present.
-- Walks the full reply chain and includes all earlier messages in order when the mention is posted in a reply thread.
-- Exposes the current server's custom emojis to the model so replies can use valid emoji tokens from that guild.
-- Supports long-term per-server memory and PDF-backed RAG using a local SQLite database on disk.
-- Supports `remember` for explicit long-term memory and `index this pdf` for PDF ingestion directly from Discord.
-- Enables OpenRouter web search automatically for `x-ai/grok-*` models unless you explicitly disable it.
-- Replies in-thread to the triggering Discord message.
-- Registers ephemeral slash commands for bot info, per-server persona management, and an owner-only data browser.
-- Uses Discord modals to create and edit personas, with the default or current system prompt prefilled.
+![greg saves a fact to long-term memory, then answers from it and creates a native Discord poll through tool calling](docs/screenshots/memory-and-poll.png)
 
-## Environment
+## Features
 
-Required variables:
+- **Mention-only:** replies only when the bot user or its managed role is mentioned in a server channel. It ignores DMs and other bots.
+- **Conversation context:** follows the full reply chain in order, attaches images from attachments and embeds (multimodal input), and gives the model the server's custom emojis so replies use valid emoji tokens.
+- **Long-term memory:** `@greg remember …` stores a memory explicitly. After normal conversations, an LLM classifier decides whether something is a lasting fact worth keeping (strict JSON output: `should_store`, `memory_text`, `reason`).
+- **PDF RAG:** `@greg index this pdf` with a PDF attached downloads it, extracts the text, splits it into overlapping chunks, embeds them through OpenRouter and stores them per server. When answering, memories and chunks are ranked by cosine similarity and the top-K are added to the prompt.
+- **Tool calling (up to 4 rounds per request):**
+  - `create_discord_poll` creates a native Discord poll when the user explicitly asks for one.
+  - `get_recent_channel_history` reads up to 20 recent channel messages, but only after the user clicks *Allow history* (consent times out after 30 s).
+- **Personas:** `/greg persona list|create|edit|switch|reset` manages a system prompt per server, optionally with its own model. Create and edit use Discord modals.
+- **Web search:** turns on OpenRouter's web plugin automatically for `x-ai/grok-*` models. Can be switched on or off.
+- **Operations:** `/greg info` shows version, uptime, model and active persona. `/greg owner guilds|data` is an owner-only data browser. The bot uses structured `slog` logging and retries transient OpenRouter and Discord errors with backoff.
 
-- `DISCORD_BOT_TOKEN`
-- `OPENROUTER_API_KEY`
-- `OPENROUTER_MODEL`
-- `OPENROUTER_EMBEDDING_MODEL`
-- `GREG_SYSTEM_PROMPT`
+## Screenshots
 
-Optional variables:
+**Consent before reading channel history.** When the model wants earlier messages, greg asks the user first and only continues with history after *Allow history* is clicked.
 
-- `VERSION` to override the bot version shown in `/greg info`; defaults to `dev`
-- `BOT_OWNER_DISCORD_ID` to override the owner-only command access; defaults to `138701123564339201`
-- `LOG_LEVEL` with `debug`, `info`, `warn`, or `error`
-- `OPENROUTER_BASE_URL` if you need to override the API base URL
-- `OPENROUTER_ENABLE_WEB_SEARCH` to force web search on or off
-- `OPENROUTER_WEB_SEARCH_ENGINE` to override the OpenRouter web plugin engine; defaults to `native`
-- `SQLITE_PATH` to control where the local SQLite database is stored
-- `RAG_TOP_K` to control how many retrieved items are injected
-- `RAG_CHUNK_SIZE_CHARS` and `RAG_CHUNK_OVERLAP_CHARS` to control PDF chunking
-- `PDF_MAX_BYTES` to cap uploaded PDF size
+![greg asks for permission before reading recent channel history, with Allow history and Continue without history buttons](docs/screenshots/history-consent.png)
 
-## Local Run
+**Slash commands.** The `/greg` subcommands, and the `/greg info` reply that only the caller can see.
 
-1. Create a real env file or export the variables from `.env.example`.
-2. Run `go mod tidy`.
-3. Run `go test ./...`.
-4. Run `go run ./cmd/greg`.
+![The /greg slash-command list with descriptions, above an ephemeral /greg info reply showing version, uptime, model and active persona](docs/screenshots/slash-commands.png)
 
-Make sure the Discord bot has the `MESSAGE CONTENT INTENT` enabled in the Discord developer portal.
-Slash commands are registered globally on startup, so Discord may take a short time to refresh the command list after the bot first comes online.
+<sub>All screenshots in this README are rendered mockups, not live captures. Their text comes from greg's actual reply strings and slash-command definitions. The users, server and channels are fictional.</sub>
 
-## Docker
+## Architecture
 
-Build:
+```mermaid
+flowchart LR
+    D[Discord message<br/>mentioning @greg] --> C[Context building<br/>reply chain · images · emojis]
+    C --> R[RAG / memory<br/>SQLite: memories + PDF chunks<br/>cosine similarity, top-K]
+    R --> P[Persona resolution<br/>system prompt + model]
+    P --> O[OpenRouter<br/>chat completions]
+    O -->|tool call| T[Tools<br/>create_discord_poll<br/>get_recent_channel_history*]
+    T -->|tool result| O
+    O --> A[Reply in thread]
+    A --> M[Memory classifier<br/>store durable facts]
+    M --> R
+    E[OpenRouter embeddings] <--> R
+```
+
+<sub>* only after the user gives consent via a button</sub>
+
+| Package | Responsibility |
+|---|---|
+| `cmd/greg` | Entry point: loads config, wires everything together, shuts down gracefully |
+| `internal/bot` | Discord event handling, context building, slash commands, modals, tool loop |
+| `internal/rag` | SQLite schema and migrations, memories, personas, PDF ingestion, chunking, embedding retrieval |
+| `internal/openrouter` | HTTP client for chat (with tools and multimodal parts) and embeddings, retry logic |
+| `internal/config` | Environment-based configuration with validation and defaults |
+
+## Tech stack
+
+Go 1.26 · [discordgo](https://github.com/bwmarrin/discordgo) · OpenRouter (chat, tool calling, embeddings, web plugin) · SQLite ([go-sqlite3](https://github.com/mattn/go-sqlite3)) · [ledongthuc/pdf](https://github.com/ledongthuc/pdf) · Docker · Fly.io · GitHub Actions
+
+## Getting started
+
+Prerequisites: Go 1.26+, a C compiler (go-sqlite3 needs CGO), a Discord application with the **Message Content Intent** turned on, and an OpenRouter API key.
+
+```bash
+git clone https://github.com/Vngdv/greg.git
+cd greg
+cp .env.example .env        # fill in your own values
+set -a && source .env && set +a
+export SQLITE_PATH=./data/greg.db
+go test ./...
+go run ./cmd/greg
+```
+
+Slash commands are registered globally on startup. Discord can take a while to show them the first time.
+
+## Configuration
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `DISCORD_BOT_TOKEN` | ✅ | – | Discord bot token |
+| `OPENROUTER_API_KEY` | ✅ | – | OpenRouter API key |
+| `OPENROUTER_MODEL` | ✅ | – | Chat model, e.g. `x-ai/grok-4.1` |
+| `OPENROUTER_EMBEDDING_MODEL` | ✅ | – | Embedding model, e.g. `openai/text-embedding-3-small` |
+| `GREG_SYSTEM_PROMPT` | ✅ | – | Default system prompt (used when no persona is active) |
+| `BOT_OWNER_DISCORD_ID` | – | *(empty)* | Your Discord user ID. Turns on the owner-only commands. If unset, they stay disabled |
+| `OPENROUTER_BASE_URL` | – | `https://openrouter.ai/api/v1` | API base URL |
+| `OPENROUTER_ENABLE_WEB_SEARCH` | – | on for `x-ai/grok-*`, otherwise off | Force web search on or off |
+| `OPENROUTER_WEB_SEARCH_ENGINE` | – | `native` | Web plugin engine |
+| `SQLITE_PATH` | – | `./data/greg.db` | SQLite database file |
+| `RAG_TOP_K` | – | `6` | Number of retrieved items added to the prompt |
+| `RAG_CHUNK_SIZE_CHARS` | – | `1200` | PDF chunk size in characters |
+| `RAG_CHUNK_OVERLAP_CHARS` | – | `200` | Overlap between chunks |
+| `PDF_MAX_BYTES` | – | `20971520` | Maximum PDF size (20 MiB) |
+| `LOG_LEVEL` | – | `info` | `debug`, `info`, `warn`, `error` |
+| `VERSION` | – | `dev` | Version shown in `/greg info` (set from the commit SHA in CI) |
+
+## Tests
+
+```bash
+go test ./...
+```
+
+Unit tests cover configuration parsing, the OpenRouter client (against `httptest` servers, including retries and tool calls), RAG storage and retrieval, and the bot's context, command and tool handling.
+
+## Deployment
+
+**Docker**
 
 ```bash
 docker build -t greg .
+docker run --rm --env-file .env -v "$PWD/data:/data" -e SQLITE_PATH=/data/greg.db greg
 ```
 
-Run:
+**Fly.io** (`fly.toml`: region `fra`, volume `greg_data` mounted at `/data`)
 
 ```bash
-docker run --rm --env-file .env greg
+fly launch --no-deploy                       # adjust `app` in fly.toml if needed
+fly volumes create greg_data --region fra --size 3
+fly secrets set DISCORD_BOT_TOKEN=... OPENROUTER_API_KEY=... \
+  OPENROUTER_MODEL=... OPENROUTER_EMBEDDING_MODEL=... GREG_SYSTEM_PROMPT='You are greg.'
+fly deploy
 ```
 
-## Fly.io
+**GitHub Actions** (`.github/workflows/ci-cd.yml`): pull requests run `go test` and `docker build`. Pushes to `main` (and manual runs) also deploy to Fly.io. Repository secrets/variables: `FLY_API_TOKEN`, `DISCORD_BOT_TOKEN`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, `OPENROUTER_EMBEDDING_MODEL`, `GREG_SYSTEM_PROMPT`.
 
-1. Create the Fly app if needed: `fly launch --no-deploy`.
-2. Set secrets:
+## Project status
 
-```bash
-fly secrets set \
-  DISCORD_BOT_TOKEN=... \
-  OPENROUTER_API_KEY=... \
-  OPENROUTER_MODEL=... \
-  OPENROUTER_EMBEDDING_MODEL=... \
-  GREG_SYSTEM_PROMPT='You are greg.'
-```
+Actively used hobby project (development March–April 2026). Possible next steps: a real vector index instead of a brute-force cosine scan, retrieval evaluation, and more tools.
 
-3. Create the volume once: `fly volumes create greg_data --region fra --size 3`
-4. Adjust `app` in `fly.toml` if `greg` is not available.
-5. Deploy with `fly deploy`.
+## License
 
-## GitHub Actions
-
-The repository includes `.github/workflows/ci-cd.yml`.
-
-- Pull requests run `go test ./...` and `docker build`.
-- Pushes to `main` run tests, build the Docker image, and deploy to Fly.io.
-- Manual deploys are available through `workflow_dispatch`.
-
-Required GitHub secret:
-
-- `FLY_API_TOKEN`
-- `DISCORD_BOT_TOKEN`
-- `OPENROUTER_API_KEY`
-- `OPENROUTER_MODEL` as a GitHub Variable or Secret
-- `OPENROUTER_EMBEDDING_MODEL` as a GitHub Variable or Secret
-- `GREG_SYSTEM_PROMPT` as a GitHub Variable or Secret
-- `VERSION` is injected automatically from `github.sha` during deploy
-
-Recommended repository setup:
-
-- keep your Fly app name correct in `fly.toml`
-- protect the `main` branch so deployments only happen from reviewed changes
+[MIT](LICENSE) © André (Vngdv)

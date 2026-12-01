@@ -889,6 +889,10 @@ func (b *Bot) requireAdmin(event *discordgo.InteractionCreate) bool {
 }
 
 func (b *Bot) requireOwner(event *discordgo.InteractionCreate) bool {
+	if b.ownerID == "" {
+		// No owner configured: owner-only commands stay disabled.
+		return false
+	}
 	return interactionUserID(event) == b.ownerID
 }
 
