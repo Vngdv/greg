@@ -506,3 +506,23 @@ func newSessionWithGuildState(guildID string, emojis []*discordgo.Emoji, roles [
 
 	return &discordgo.Session{State: state}
 }
+
+func TestRequireOwnerDeniesEveryoneWhenOwnerUnset(t *testing.T) {
+	t.Parallel()
+
+	b := &Bot{}
+
+	noUserEvent := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{}}
+	if b.requireOwner(noUserEvent) {
+		t.Fatal("expected owner check to fail for an event without a user when no owner is configured")
+	}
+
+	userEvent := &discordgo.InteractionCreate{
+		Interaction: &discordgo.Interaction{
+			Member: &discordgo.Member{User: &discordgo.User{ID: "user-1"}},
+		},
+	}
+	if b.requireOwner(userEvent) {
+		t.Fatal("expected owner check to fail when no owner is configured")
+	}
+}

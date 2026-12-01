@@ -40,6 +40,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	_ = os.Unsetenv("OPENROUTER_BASE_URL")
 	_ = os.Unsetenv("LOG_LEVEL")
 	_ = os.Unsetenv("OPENROUTER_ENABLE_WEB_SEARCH")
+	_ = os.Unsetenv("BOT_OWNER_DISCORD_ID")
 
 	cfg, err := Load()
 	if err != nil {
@@ -66,8 +67,8 @@ func TestLoadAppliesDefaults(t *testing.T) {
 		t.Fatalf("expected default version %q, got %q", "dev", cfg.Version)
 	}
 
-	if cfg.OwnerDiscordID != "138701123564339201" {
-		t.Fatalf("expected default owner id %q, got %q", "138701123564339201", cfg.OwnerDiscordID)
+	if cfg.OwnerDiscordID != "" {
+		t.Fatalf("expected owner id to be empty by default, got %q", cfg.OwnerDiscordID)
 	}
 }
 
